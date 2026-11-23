@@ -83,7 +83,7 @@ final class CartDiscountResolutionService implements ResetInterface
                     continue;
                 }
             } catch (\InvalidArgumentException $exception) {
-                //Placeholder runtime absent du contexte courant (ex: visiteur anonyme)
+                //A runtime placeholder the current context does not provide (an anonymous visitor, for instance)
                 Tlog::getInstance()->addWarning(sprintf(
                     'QueryBuilder: cart discount rule "%s" skipped: %s',
                     $rule->getName(),
