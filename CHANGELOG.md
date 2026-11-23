@@ -4,6 +4,15 @@ All notable changes to this module are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the module adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.0] 2026-12-15
+
+### Fixed
+- The cart discount of an ApplyCartDiscount rule is no longer lost on Thelia 3.4: it is added back wherever the core prices the coupons again, that is on the choice of the delivery module and of the addresses, the switch of sale unit, the lines repriced or removed by the core, the lines adjusted to their combination, the VAT number check, and right before the order is created (`ORDER_PAY`), so the order carries it.
+- The rule amount is never counted twice by a later request: what was written last is kept in the session of the visitor instead of the request, and where the core may leave the column as it is (`ORDER_PAY`, VAT number check) a session that knows nothing of the cart (expired, cart restored from its cookie) starts from the discount of the coupons.
+- The amount of a rule that no longer applies (turned off, conditions no longer met) is taken back from the cart.
+- The current discount is read from the cart as the core wrote it, even when Propel pools no instances (a Messenger worker).
+- A long-running process (Messenger worker) starts each request without the cart discounts resolved or the carts flagged by the previous one.
+
 ## [2.4.0] 2026-12-15
 
 ### Changed
@@ -107,6 +116,7 @@ Port of the module to Thelia 3. The Thelia 2 line (1.x) is maintained on the `th
 - The `/query_builder/products/{hookCode}` Symfony route, replaced by the API Platform resource.
 - The `product.top` and `product.bottom` `BaseHook` front hooks, replaced by the theme hook implementation.
 
+[2.5.0]: https://github.com/thelia-modules/QueryBuilder/releases/tag/2.5.0
 [2.4.0]: https://github.com/thelia-modules/QueryBuilder/releases/tag/2.4.0
 [2.3.0]: https://github.com/thelia-modules/QueryBuilder/releases/tag/2.3.0
 [2.2.0]: https://github.com/thelia-modules/QueryBuilder/releases/tag/2.2.0
