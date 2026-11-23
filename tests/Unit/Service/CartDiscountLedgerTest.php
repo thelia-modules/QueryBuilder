@@ -7,6 +7,10 @@ namespace QueryBuilder\Tests\Unit\Service;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\TestCase;
 use QueryBuilder\Service\CartDiscountLedger;
+use Symfony\Component\HttpFoundation\Request;
+use Symfony\Component\HttpFoundation\RequestStack;
+use Symfony\Component\HttpFoundation\Session\Session;
+use Symfony\Component\HttpFoundation\Session\Storage\MockArraySessionStorage;
 
 final class CartDiscountLedgerTest extends TestCase
 {
@@ -57,5 +61,78 @@ final class CartDiscountLedgerTest extends TestCase
         self::assertSame(10.0, $ledger->nextTotal(1, 0.0, 10.0));
         self::assertSame(3.33, $ledger->nextTotal(2, 0.0, 3.333));
         self::assertSame(3.33, $ledger->nextTotal(2, 3.33, 3.333));
+    }
+
+    #[Test]
+    public function theSessionRemembersWhatWasWrittenForTheNextRequest(): void
+    {
+        $requestStack = $this->requestStackWithAStartedSession();
+        (new CartDiscountLedger($requestStack))->nextTotal(1, 5.0, 10.0);
+
+        //Next request: a new ledger, the same session; the core left the column as it was
+        self::assertSame(15.0, (new CartDiscountLedger($requestStack))->nextTotal(1, 15.0, 10.0));
+    }
+
+    #[Test]
+    public function aResetForgetsTheRequestButNotTheSession(): void
+    {
+        $withoutSession = new CartDiscountLedger();
+        $withoutSession->nextTotal(1, 5.0, 10.0);
+        $withoutSession->reset();
+
+        self::assertSame(25.0, $withoutSession->nextTotal(1, 15.0, 10.0), 'nothing is known of the previous request');
+
+        $withSession = new CartDiscountLedger($this->requestStackWithAStartedSession());
+        $withSession->nextTotal(1, 5.0, 10.0);
+        $withSession->reset();
+
+        self::assertSame(15.0, $withSession->nextTotal(1, 15.0, 10.0), 'the session still knows');
+    }
+
+    #[Test]
+    public function aRuleThatNoLongerAppliesTakesBackWhatItAdded(): void
+    {
+        $ledger = new CartDiscountLedger();
+        $ledger->nextTotal(1, 5.0, 10.0);
+
+        self::assertSame(5.0, $ledger->totalWithoutRule(1, 15.0));
+        self::assertNull($ledger->totalWithoutRule(1, 5.0), 'forgotten once taken back');
+    }
+
+    #[Test]
+    public function aColumnRewrittenSinceHoldsNothingOfTheRule(): void
+    {
+        $ledger = new CartDiscountLedger();
+        $ledger->nextTotal(1, 5.0, 10.0);
+
+        self::assertNull($ledger->totalWithoutRule(1, 5.0), 'the core rewrote the coupons alone');
+        self::assertNull($ledger->totalWithoutRule(2, 7.0), 'nothing was ever written for this cart');
+    }
+
+    #[Test]
+    public function onlyTheCartWrittenLastIsRemembered(): void
+    {
+        $ledger = new CartDiscountLedger($this->requestStackWithAStartedSession());
+        self::assertFalse($ledger->knows(1));
+
+        $ledger->nextTotal(1, 5.0, 10.0);
+        self::assertTrue($ledger->knows(1));
+
+        //The session now holds another cart: the previous one is not kept
+        $ledger->nextTotal(2, 0.0, 4.0);
+        self::assertFalse($ledger->knows(1));
+        self::assertTrue($ledger->knows(2));
+    }
+
+    private function requestStackWithAStartedSession(): RequestStack
+    {
+        $session = new Session(new MockArraySessionStorage());
+        $session->start();
+        $request = new Request();
+        $request->setSession($session);
+        $requestStack = new RequestStack();
+        $requestStack->push($request);
+
+        return $requestStack;
     }
 }
