@@ -11,30 +11,48 @@ use Symfony\Component\EventDispatcher\EventDispatcherInterface;
 use Symfony\Component\EventDispatcher\EventSubscriberInterface;
 use Symfony\Component\HttpFoundation\RequestStack;
 use Symfony\Contracts\EventDispatcher\Event;
+use Symfony\Contracts\Service\ResetInterface;
 use Thelia\Api\Bridge\Propel\Event\DeliveryModuleOptionEvent;
 use Thelia\Core\Event\Cart\CartCheckoutEvent;
 use Thelia\Core\Event\Cart\CartEvent;
+use Thelia\Core\Event\Cart\CartItemQuantityAdjustedEvent;
 use Thelia\Core\Event\Order\OrderEvent;
 use Thelia\Core\Event\TheliaEvents;
 use Thelia\Core\HttpFoundation\Session\Session;
+use Thelia\Domain\Promotion\Coupon\Service\CouponManager;
 use Thelia\Log\Tlog;
 use Thelia\Model\Cart;
+use Thelia\Model\CartQuery;
 use Thelia\Model\Event\AddressEvent;
 
 /**
  * Applies the ApplyCartDiscount rule discounts on the core Thelia discount
- * channel (cart.discount / order.discount) — deliberately WITHOUT any coupon
- * machinery (no CouponManager, no coupon facade, no coupon session): coupons
+ * channel (cart.discount / order.discount), without applying any coupon: coupons
  * remain a separate channel and both amounts simply add up in the column.
  *
  * Anti-accumulation: the listener adds its amount on top of the current
- * cart.discount (owned by whoever wrote it before us — the core resets it to
- * an absolute value at priority 10 on these same events, we run at 1; the
- * coupon consume/clear handlers do the same absolute write at priority 128
- * on COUPON_CONSUME / COUPON_CLEAR_ALL, hence our subscription there too). But
- * cart events may NEST (a listener re-dispatching CART_ADDITEM while handling
- * one), so the current value may still CONTAIN our own previous addition:
- * CartDiscountLedger tracks what this request wrote and never adds it twice.
+ * cart.discount, owned by whoever wrote it before us. The core coupon action
+ * prices the coupons again and writes them as an absolute value at priority 10
+ * (128 on COUPON_CONSUME / COUPON_CLEAR_ALL) on every point listed in
+ * getSubscribedEvents(), and the listener runs right after it: at priority 1,
+ * and at 150 on ORDER_PAY, between the last pricing of the coupons (200) and
+ * the creation of the order (128). On some of these points the core only prices
+ * the coupons when they can explain the discount, and cart events may nest, so
+ * the current value may still contain the amount added by an earlier pass:
+ * CartDiscountLedger keeps, in the session of the visitor, what was written
+ * last, and never adds it twice. When no rule discounts the cart any more, the
+ * amount it added is taken back. Where the core may have left the column as it
+ * was and the session knows nothing of the cart (it expired, the cart came back
+ * from its cookie), the listener starts from the discount of the coupons, the
+ * value the core would have written, read without applying any coupon.
+ *
+ * Not readonly: the carts adjusted while restored are remembered until the
+ * session holds them, and forgotten between two requests of a long-running
+ * process (reset()).
+ *
+ * The current discount is read from the cart as the core wrote it: on the cart
+ * of the session, which is not the instance the event carries when Propel pools
+ * no instances (a worker, the test suite).
  *
  * Free shipping follows the coupon path of the core: CART_SET_POSTAGE at
  * priority 133, right before the core coupon check (132) and the core postage
@@ -47,15 +65,36 @@ use Thelia\Model\Event\AddressEvent;
  * module computed: once every module has answered, a rule offering the shipping
  * zeroes them so the card and the summary announce the same free delivery.
  */
-final readonly class CartDiscountListener implements EventSubscriberInterface
+final class CartDiscountListener implements EventSubscriberInterface, ResetInterface
 {
+    private const TOLERANCE = 0.001;
+
+    /**
+     * The points where the core prices the coupons only when they can explain the
+     * discount, and may leave the column as it is.
+     */
+    private const COLUMN_MAY_BE_LEFT_AS_IS = [
+        TheliaEvents::ORDER_PAY,
+        TheliaEvents::VAT_NUMBER_VERIFIED,
+    ];
+
+    /** @var array<int, true> carts whose lines were adjusted while restored, priced once the session holds them */
+    private array $adjustedWhileRestored = [];
+
     public function __construct(
-        private RequestStack $requestStack,
-        private EventDispatcherInterface $eventDispatcher,
-        private CartDiscountCalculator $cartDiscountCalculator,
-        private CartDiscountLedger $cartDiscountLedger,
-        private DeliveryModuleOptionPostageClearer $deliveryModuleOptionPostageClearer,
+        private readonly RequestStack $requestStack,
+        private readonly EventDispatcherInterface $eventDispatcher,
+        private readonly CartDiscountCalculator $cartDiscountCalculator,
+        private readonly CartDiscountLedger $cartDiscountLedger,
+        private readonly DeliveryModuleOptionPostageClearer $deliveryModuleOptionPostageClearer,
+        private readonly CouponManager $couponManager,
     ) {
+    }
+
+    /** A long-running process starts each request without the carts flagged by the previous one. */
+    public function reset(): void
+    {
+        $this->adjustedWhileRestored = [];
     }
 
     public static function getSubscribedEvents(): array
@@ -64,17 +103,29 @@ final readonly class CartDiscountListener implements EventSubscriberInterface
             TheliaEvents::CART_ADDITEM => ['updateCartDiscount', 1],
             TheliaEvents::CART_UPDATEITEM => ['updateCartDiscount', 1],
             TheliaEvents::CART_DELETEITEM => ['updateCartDiscount', 1],
+            TheliaEvents::CART_SALE_UNIT_SWITCHED => ['updateCartDiscount', 1],
+            TheliaEvents::CART_LINES_REPRICED => ['updateCartDiscount', 1],
+            TheliaEvents::CART_LINES_REMOVED => ['updateCartDiscount', 1],
+            TheliaEvents::CART_ITEM_QUANTITY_ADJUSTED => ['updateDiscountOfAnAdjustedCart', 1],
+            TheliaEvents::CART_FOLLOW_SALE_UNIT => ['updateDiscountOfACartAdjustedWhileRestored', 1],
             TheliaEvents::CUSTOMER_LOGIN => ['updateCartDiscount', 1],
             TheliaEvents::COUPON_CONSUME => ['updateCartDiscount', 1],
             TheliaEvents::COUPON_CLEAR_ALL => ['updateCartDiscount', 1],
             AddressEvent::POST_UPDATE => ['updateCartDiscount', 1],
+            TheliaEvents::CART_SET_DELIVERY_MODULE => ['updateCartDiscount', 1],
+            TheliaEvents::CART_SET_DELIVERY_ADDRESS => ['updateCartDiscount', 1],
+            TheliaEvents::CART_SET_DELIVERY_ADDRESS_MANUAL => ['updateCartDiscount', 1],
+            TheliaEvents::CART_SET_INVOICE_ADDRESS => ['updateCartDiscount', 1],
+            TheliaEvents::CART_SET_INVOICE_ADDRESS_MANUAL => ['updateCartDiscount', 1],
+            TheliaEvents::VAT_NUMBER_VERIFIED => ['updateCartDiscount', 1],
+            TheliaEvents::ORDER_PAY => ['updateCartDiscount', 150],
             TheliaEvents::CART_SET_POSTAGE => ['removeCartPostageWhenFreeShipping', 133],
             TheliaEvents::ORDER_SET_POSTAGE => ['removeOrderPostageWhenFreeShipping', 133],
             TheliaEvents::MODULE_DELIVERY_GET_OPTIONS => ['removeDeliveryOptionsPostageWhenFreeShipping', -128],
         ];
     }
 
-    public function updateCartDiscount(Event $event): void
+    public function updateCartDiscount(Event $event, ?string $eventName = null): void
     {
         try {
             $session = $this->getStartedSession();
@@ -83,10 +134,9 @@ final readonly class CartDiscountListener implements EventSubscriberInterface
                 return;
             }
 
-            //Sur les événements panier le cart est porté par l'événement ; sinon
-            //(login, adresse) le core vient de résoudre le panier de session à
-            //prio 10, le relire ici est sans risque de boucle de restauration
-            //Thelia 3: the session needs the dispatcher to restore or create the cart
+            //On the cart events the cart is carried by the event; elsewhere (sign-in,
+            //address, checkout selections, payment) the core has just resolved the cart
+            //of the session at a higher priority, so reading it again cannot restore it twice
             $cart = $event instanceof CartEvent
                 ? $event->getCart()
                 : $session->getSessionCart($this->eventDispatcher);
@@ -95,25 +145,119 @@ final readonly class CartDiscountListener implements EventSubscriberInterface
                 return;
             }
 
-            $ruleDiscountAmount = $this->cartDiscountCalculator->resolve($cart)?->amount;
+            $this->applyRuleDiscount($session, $cart, \in_array($eventName, self::COLUMN_MAY_BE_LEFT_AS_IS, true));
+        } catch (\Throwable $throwable) {
+            //Never block the cart for a discount
+            Tlog::getInstance()->addError('QueryBuilder: cart discount not applied: ' . $throwable->getMessage());
+        }
+    }
 
-            if ($ruleDiscountAmount === null || $ruleDiscountAmount <= 0) {
+    /**
+     * A line the rules of its combination brought down or removed: the core prices the
+     * discount of the cart of the session at once, and the one of a cart being restored
+     * once the session holds it (updateDiscountOfACartAdjustedWhileRestored()).
+     */
+    public function updateDiscountOfAnAdjustedCart(CartItemQuantityAdjustedEvent $event): void
+    {
+        try {
+            $session = $this->getStartedSession();
+
+            if ($session === null) {
                 return;
             }
 
-            $totalDiscount = $this->cartDiscountLedger->nextTotal(
-                (int) $cart->getId(),
-                (float) $cart->getDiscount(),
-                $ruleDiscountAmount
-            );
+            $cartId = (int) $event->getCartItem()->getCartId();
 
-            //Propel decimal columns are typed string under Thelia 3
-            $cart->setDiscount((string) $totalDiscount)->save();
-            $session->getOrder()?->setDiscount((string) $totalDiscount);
+            if ((int) $session->get(Session::SESSION_CART_ID_NAME) !== $cartId) {
+                $this->adjustedWhileRestored[$cartId] = true;
+
+                return;
+            }
+
+            $cart = $session->getSessionCart($this->eventDispatcher);
+
+            if ($cart instanceof Cart) {
+                $this->applyRuleDiscount($session, $cart, true);
+            }
         } catch (\Throwable $throwable) {
-            //Ne jamais bloquer le panier pour une remise
-            Tlog::getInstance()->addError('QueryBuilder: cart discount not applied: ' . $throwable->getMessage());
+            Tlog::getInstance()->addError('QueryBuilder: cart discount not applied on an adjusted cart: ' . $throwable->getMessage());
         }
+    }
+
+    /**
+     * Session::getSessionCart() hands every cart out through CART_FOLLOW_SALE_UNIT: only
+     * a cart adjusted while it was restored is priced here, never the others, which would
+     * cost a rule evaluation on every read of the cart.
+     */
+    public function updateDiscountOfACartAdjustedWhileRestored(CartEvent $event): void
+    {
+        $cartId = (int) $event->getCart()->getId();
+
+        if (!isset($this->adjustedWhileRestored[$cartId])) {
+            return;
+        }
+
+        unset($this->adjustedWhileRestored[$cartId]);
+
+        try {
+            $session = $this->getStartedSession();
+
+            if ($session !== null) {
+                $this->applyRuleDiscount($session, $event->getCart(), true);
+            }
+        } catch (\Throwable $throwable) {
+            Tlog::getInstance()->addError('QueryBuilder: cart discount not applied on a restored cart: ' . $throwable->getMessage());
+        }
+    }
+
+    /**
+     * @param bool $columnMayBeLeftAsIs whether the core may have left the column as it was on
+     *                                  this point: when nothing tells what the module wrote on
+     *                                  it (a session that expired, a cart restored from its
+     *                                  cookie), the coupons are what the column should hold
+     */
+    private function applyRuleDiscount(Session $session, Cart $cart, bool $columnMayBeLeftAsIs = false): void
+    {
+        $cartId = (int) $cart->getId();
+        $persistedCart = $this->persistedInstanceOf($cart);
+        $columnDiscount = (float) $persistedCart->getDiscount();
+        $ruleDiscountAmount = $this->cartDiscountCalculator->resolve($cart)?->amount;
+        $ruleApplies = $ruleDiscountAmount !== null && $ruleDiscountAmount > 0;
+
+        if ($columnMayBeLeftAsIs && !$this->cartDiscountLedger->knows($cartId)) {
+            $this->couponManager->invalidateCurrentCoupons();
+            $couponsDiscount = $this->couponManager->getDiscount();
+
+            $totalDiscount = $ruleApplies
+                ? $this->cartDiscountLedger->nextTotal($cartId, $couponsDiscount, $ruleDiscountAmount)
+                : round($couponsDiscount, 2);
+        } else {
+            $totalDiscount = $ruleApplies
+                ? $this->cartDiscountLedger->nextTotal($cartId, $columnDiscount, $ruleDiscountAmount)
+                : $this->cartDiscountLedger->totalWithoutRule($cartId, $columnDiscount);
+        }
+
+        if ($totalDiscount === null) {
+            return;
+        }
+
+        //Propel decimal columns are typed string under Thelia 3
+        if (abs($columnDiscount - $totalDiscount) >= self::TOLERANCE) {
+            $persistedCart->setDiscount((string) $totalDiscount)->save();
+        }
+
+        $cart->setDiscount((string) $totalDiscount);
+        $session->getOrder()?->setDiscount((string) $totalDiscount);
+    }
+
+    /**
+     * The cart as the core last wrote it. The core writes the discount on the cart of the
+     * session: the instance the event carries when Propel pools its instances (a web
+     * request), another one when it pools none (a worker, the test suite).
+     */
+    private function persistedInstanceOf(Cart $cart): Cart
+    {
+        return CartQuery::create()->findPk($cart->getId()) ?? $cart;
     }
 
     /** Thelia 3 checkout: the postage is computed on the cart (Flexy, API). */

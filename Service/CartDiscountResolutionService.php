@@ -10,6 +10,7 @@ use QueryBuilder\Discount\CartDiscount;
 use QueryBuilder\Model\QueryBuilderActionQuery;
 use QueryBuilder\Model\QueryBuilderRuleQuery;
 use QueryBuilder\Query\RuntimeContext;
+use Symfony\Contracts\Service\ResetInterface;
 use Thelia\Log\Tlog;
 
 /**
@@ -21,7 +22,7 @@ use Thelia\Log\Tlog;
  * Not readonly: the result is memoized per context for the request (the cart
  * events can fire several times per request).
  */
-final class CartDiscountResolutionService
+final class CartDiscountResolutionService implements ResetInterface
 {
     /** @var array<string, CartDiscount|null> */
     private array $memoizedDiscounts = [];
@@ -40,6 +41,12 @@ final class CartDiscountResolutionService
         }
 
         return $this->memoizedDiscounts[$memoKey];
+    }
+
+    /** A long-running process starts each request without the answers of the previous one. */
+    public function reset(): void
+    {
+        $this->memoizedDiscounts = [];
     }
 
     private function resolve(RuntimeContext $runtimeContext): ?CartDiscount
