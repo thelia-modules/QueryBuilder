@@ -87,6 +87,35 @@ final class DiscountCatalogPriceResolverTest extends ActionIntegrationTestCase
         self::assertTrue($prices[$pse->getId()]->displayInitialPrice);
     }
 
+    /**
+     * Since Thelia 3.4 the core guards read the catalog activity directly, without asking
+     * hasActivePublicRule(): each of them has to be told about a running discount rule.
+     */
+    #[Test]
+    public function aDiscountRuleOpensEveryPricingGuardOfTheCore(): void
+    {
+        $this->discountRule(20.0);
+        $this->newRequest();
+
+        self::assertTrue($this->activityChecker->mayResolveEffectivePriceFor(null), 'the effective prices are resolved');
+        self::assertTrue($this->activityChecker->mayPriceBeyondCatalog(null), 'the readers of a visitor price ask');
+        self::assertTrue($this->activityChecker->mayPriceBeyondCatalogAsideFromBundles(null), 'the cart lines are refreshed');
+        self::assertTrue($this->activityChecker->pricesDependOnWhoIsAsking(null), 'the shared caches step aside');
+    }
+
+    #[Test]
+    public function withoutADiscountRuleThePricingGuardsGiveTheAnswerOfTheCore(): void
+    {
+        $this->newRequest();
+        $inner = $this->innerActivityChecker();
+
+        self::assertSame($inner->mayResolveEffectivePriceFor(null), $this->activityChecker->mayResolveEffectivePriceFor(null));
+        self::assertSame($inner->mayPriceBeyondCatalog(null), $this->activityChecker->mayPriceBeyondCatalog(null));
+        self::assertSame($inner->mayPriceBeyondCatalogAsideFromBundles(null), $this->activityChecker->mayPriceBeyondCatalogAsideFromBundles(null));
+        self::assertSame($inner->pricesDependOnWhoIsAsking(null), $this->activityChecker->pricesDependOnWhoIsAsking(null));
+        self::assertSame($inner->mayOrderDifferFromThePublicPrice(null), $this->activityChecker->mayOrderDifferFromThePublicPrice(null));
+    }
+
     #[Test]
     public function aNonStackableRuleLeavesABetterCatalogPromotionToTheCatalog(): void
     {
@@ -152,6 +181,18 @@ final class DiscountCatalogPriceResolverTest extends ActionIntegrationTestCase
     {
         $this->activityChecker->reset();
         $this->getService(EffectivePriceCatalog::class)->reset();
+    }
+
+    /**
+     * The core checker the module decorates, read off the decorator.
+     */
+    private function innerActivityChecker(): PricingActivityChecker
+    {
+        $inner = (new \ReflectionProperty(DiscountPricingActivityChecker::class, 'inner'))->getValue($this->activityChecker);
+        self::assertInstanceOf(PricingActivityChecker::class, $inner);
+        self::assertNotInstanceOf(DiscountPricingActivityChecker::class, $inner);
+
+        return $inner;
     }
 
     /**
