@@ -8,6 +8,7 @@ use PHPUnit\Framework\Attributes\Test;
 use QueryBuilder\Action\ActionInterface;
 use QueryBuilder\Action\ApplyCartDiscountAction;
 use QueryBuilder\Enum\Context;
+use QueryBuilder\EventListener\CartDiscountListener;
 use QueryBuilder\Model\QueryBuilderAction;
 use QueryBuilder\Model\QueryBuilderRule;
 use QueryBuilder\QueryBuilder;
@@ -20,10 +21,16 @@ use Thelia\Condition\ConditionFactory;
 use Thelia\Condition\Implementation\MatchForEveryone;
 use Thelia\Core\Event\Cart\CartCheckoutEvent;
 use Thelia\Core\Event\Cart\CartCreateEvent;
+use Symfony\Contracts\EventDispatcher\Event;
 use Thelia\Core\Event\Cart\CartEvent;
+use Thelia\Core\Event\Cart\CartItemQuantityAdjustedEvent;
 use Thelia\Core\Event\Order\OrderEvent;
 use Thelia\Core\Event\TheliaEvents;
 use Thelia\Core\HttpFoundation\Session\Session;
+use Thelia\Domain\Catalog\Quantity\QuantityAdjustment;
+use Thelia\Domain\Catalog\Quantity\QuantityDecision;
+use Thelia\Domain\Catalog\Quantity\QuantityRule;
+use Thelia\Model\CartItemQuery;
 use Thelia\Domain\Promotion\Coupon\Service\CouponManager;
 use Thelia\Model\Cart;
 use Thelia\Model\CartQuery;
@@ -154,15 +161,82 @@ final class CartRuleDiscountTest extends ActionIntegrationTestCase
     }
 
     #[Test]
-    public function aRuleTurnedOffWhileTheSessionWasLostLeavesNoDiscount(): void
+    public function theRuleDiscountIsNotCountedTwiceByTheVatNumberCheckOnceTheSessionIsLost(): void
     {
-        $rule = $this->cartDiscountRule();
-        $this->cartWithAProduct();
+        $this->cartDiscountRule();
+        $cart = $this->cartWithAProduct();
+        $expected = $this->ruleAmount($cart);
 
-        $rule->setActivate(0)->save();
+        $this->sessionLost();
+        // The point as the module hears it: the core check itself needs an address and a verifier.
+        $this->getService(CartDiscountListener::class)->updateCartDiscount(new Event(), TheliaEvents::VAT_NUMBER_VERIFIED);
+
+        self::assertEqualsWithDelta($expected, $this->discountOf($cart), 0.001);
+    }
+
+    /**
+     * Like the core, which leaves a discount no coupon explains, the module takes back
+     * only what it wrote: a shop without a cart rule keeps the discount another module put.
+     */
+    #[Test]
+    public function aDiscountPutBySomethingElseIsKeptAtPaymentWhenNoRuleApplies(): void
+    {
+        $cart = $this->cartWithAProduct();
+        $this->reloaded($cart)->setDiscount('10')->save();
+
         $this->sessionLost();
 
-        self::assertEqualsWithDelta(0.0, $this->discountWhenTheOrderIsCreated(), 0.001);
+        self::assertEqualsWithDelta(10.0, $this->discountWhenTheOrderIsCreated(), 0.001);
+    }
+
+    #[Test]
+    public function theRuleDiscountSurvivesALineAdjustedToItsCombination(): void
+    {
+        $this->cartDiscountRule();
+        $cart = $this->cartWithAProduct();
+        $expected = $this->ruleAmount($cart);
+
+        $this->dispatch($this->quantityAdjusted($cart), TheliaEvents::CART_ITEM_QUANTITY_ADJUSTED);
+
+        self::assertEqualsWithDelta($expected, $this->discountOf($cart), 0.001);
+    }
+
+    /**
+     * A cart read back from its cookie is adjusted before the session holds it: the core
+     * and the module price it once the session hands it out.
+     */
+    #[Test]
+    public function theRuleDiscountSurvivesALineAdjustedWhileTheCartIsRestored(): void
+    {
+        $this->cartDiscountRule();
+        $cart = $this->cartWithAProduct();
+        $expected = $this->ruleAmount($cart);
+
+        $this->session()->set(Session::SESSION_CART_ID_NAME, 0);
+        $this->dispatch($this->quantityAdjusted($cart), TheliaEvents::CART_ITEM_QUANTITY_ADJUSTED);
+        $this->session()->set(Session::SESSION_CART_ID_NAME, $cart->getId());
+
+        $this->dispatch(new CartEvent($this->reloaded($cart)), TheliaEvents::CART_FOLLOW_SALE_UNIT);
+
+        self::assertEqualsWithDelta($expected, $this->discountOf($cart), 0.001);
+    }
+
+    #[Test]
+    public function aCartFlaggedByAnEarlierRequestOfTheProcessIsForgotten(): void
+    {
+        $this->cartDiscountRule();
+        $cart = $this->cartWithAProduct();
+        $listener = $this->getService(CartDiscountListener::class);
+        $flagged = new \ReflectionProperty(CartDiscountListener::class, 'adjustedWhileRestored');
+
+        $this->session()->set(Session::SESSION_CART_ID_NAME, 0);
+        $this->dispatch($this->quantityAdjusted($cart), TheliaEvents::CART_ITEM_QUANTITY_ADJUSTED);
+        $this->session()->set(Session::SESSION_CART_ID_NAME, $cart->getId());
+        self::assertSame([(int) $cart->getId() => true], $flagged->getValue($listener));
+
+        $listener->reset();
+
+        self::assertSame([], $flagged->getValue($listener));
     }
 
     #[Test]
@@ -267,6 +341,20 @@ final class CartRuleDiscountTest extends ActionIntegrationTestCase
         $this->dispatch($addEvent, TheliaEvents::CART_ADDITEM);
 
         return $cart;
+    }
+
+    /**
+     * The only line of the cart, brought down by the rules of its combination.
+     */
+    private function quantityAdjusted(Cart $cart): CartItemQuantityAdjustedEvent
+    {
+        $line = CartItemQuery::create()->findOneByCartId($cart->getId());
+        self::assertNotNull($line);
+
+        return new CartItemQuantityAdjustedEvent(
+            $line,
+            new QuantityDecision(2.0, 1.0, QuantityAdjustment::OffStep, new QuantityRule()),
+        );
     }
 
     private function ruleAmount(Cart $cart): float

@@ -109,6 +109,20 @@ final class CartDiscountLedgerTest extends TestCase
         self::assertNull($ledger->totalWithoutRule(2, 7.0), 'nothing was ever written for this cart');
     }
 
+    /**
+     * Known limit, kept on purpose: coupons rewritten to exactly the total written last
+     * cannot be told from an untouched column, and the rule amount is taken off them once.
+     */
+    #[Test]
+    public function couponsRewrittenToTheLastTotalAreReadAsAnUntouchedColumn(): void
+    {
+        $ledger = new CartDiscountLedger();
+        $ledger->nextTotal(1, 10.0, 5.0);
+
+        //A 15 coupon replaced the 10 one: the truth would be 20
+        self::assertSame(15.0, $ledger->nextTotal(1, 15.0, 5.0));
+    }
+
     #[Test]
     public function onlyTheCartWrittenLastIsRemembered(): void
     {

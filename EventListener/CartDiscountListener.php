@@ -41,10 +41,11 @@ use Thelia\Model\Event\AddressEvent;
  * the current value may still contain the amount added by an earlier pass:
  * CartDiscountLedger keeps, in the session of the visitor, what was written
  * last, and never adds it twice. When no rule discounts the cart any more, the
- * amount it added is taken back. Where the core may have left the column as it
- * was and the session knows nothing of the cart (it expired, the cart came back
- * from its cookie), the listener starts from the discount of the coupons, the
- * value the core would have written, read without applying any coupon.
+ * amount it added is taken back; a discount put by something else is left alone.
+ * Where the core may have left the column as it was, a rule applies and the
+ * session knows nothing of the cart (it expired, the cart came back from its
+ * cookie), the listener starts from the discount of the coupons, the value the
+ * core would have written, read without applying any coupon.
  *
  * Not readonly: the carts adjusted while restored are remembered until the
  * session holds them, and forgotten between two requests of a long-running
@@ -67,8 +68,6 @@ use Thelia\Model\Event\AddressEvent;
  */
 final class CartDiscountListener implements EventSubscriberInterface, ResetInterface
 {
-    private const TOLERANCE = 0.001;
-
     /**
      * The points where the core prices the coupons only when they can explain the
      * discount, and may leave the column as it is.
@@ -80,6 +79,9 @@ final class CartDiscountListener implements EventSubscriberInterface, ResetInter
 
     /** @var array<int, true> carts whose lines were adjusted while restored, priced once the session holds them */
     private array $adjustedWhileRestored = [];
+
+    /** How deep the current CART_FOLLOW_SALE_UNIT dispatches are nested */
+    private int $cartHandOutDepth = 0;
 
     public function __construct(
         private readonly RequestStack $requestStack,
@@ -95,6 +97,7 @@ final class CartDiscountListener implements EventSubscriberInterface, ResetInter
     public function reset(): void
     {
         $this->adjustedWhileRestored = [];
+        $this->cartHandOutDepth = 0;
     }
 
     public static function getSubscribedEvents(): array
@@ -107,7 +110,10 @@ final class CartDiscountListener implements EventSubscriberInterface, ResetInter
             TheliaEvents::CART_LINES_REPRICED => ['updateCartDiscount', 1],
             TheliaEvents::CART_LINES_REMOVED => ['updateCartDiscount', 1],
             TheliaEvents::CART_ITEM_QUANTITY_ADJUSTED => ['updateDiscountOfAnAdjustedCart', 1],
-            TheliaEvents::CART_FOLLOW_SALE_UNIT => ['updateDiscountOfACartAdjustedWhileRestored', 1],
+            TheliaEvents::CART_FOLLOW_SALE_UNIT => [
+                ['enterCartHandOut', 255],
+                ['updateDiscountOfACartAdjustedWhileRestored', 1],
+            ],
             TheliaEvents::CUSTOMER_LOGIN => ['updateCartDiscount', 1],
             TheliaEvents::COUPON_CONSUME => ['updateCartDiscount', 1],
             TheliaEvents::COUPON_CLEAR_ALL => ['updateCartDiscount', 1],
@@ -184,16 +190,26 @@ final class CartDiscountListener implements EventSubscriberInterface, ResetInter
         }
     }
 
+    public function enterCartHandOut(): void
+    {
+        ++$this->cartHandOutDepth;
+    }
+
     /**
      * Session::getSessionCart() hands every cart out through CART_FOLLOW_SALE_UNIT: only
      * a cart adjusted while it was restored is priced here, never the others, which would
      * cost a rule evaluation on every read of the cart.
+     *
+     * The core prices that cart on the same event, and reads the cart of the session while
+     * it does, which hands it out again: the nested dispatches run before the core writes
+     * the column. The cart is priced on the outermost one only, once the core has written.
      */
     public function updateDiscountOfACartAdjustedWhileRestored(CartEvent $event): void
     {
+        $this->cartHandOutDepth = max(0, $this->cartHandOutDepth - 1);
         $cartId = (int) $event->getCart()->getId();
 
-        if (!isset($this->adjustedWhileRestored[$cartId])) {
+        if ($this->cartHandOutDepth > 0 || !isset($this->adjustedWhileRestored[$cartId])) {
             return;
         }
 
@@ -212,42 +228,54 @@ final class CartDiscountListener implements EventSubscriberInterface, ResetInter
 
     /**
      * @param bool $columnMayBeLeftAsIs whether the core may have left the column as it was on
-     *                                  this point: when nothing tells what the module wrote on
-     *                                  it (a session that expired, a cart restored from its
-     *                                  cookie), the coupons are what the column should hold
+     *                                  this point (resolveTotalDiscount())
      */
     private function applyRuleDiscount(Session $session, Cart $cart, bool $columnMayBeLeftAsIs = false): void
     {
-        $cartId = (int) $cart->getId();
         $persistedCart = $this->persistedInstanceOf($cart);
         $columnDiscount = (float) $persistedCart->getDiscount();
-        $ruleDiscountAmount = $this->cartDiscountCalculator->resolve($cart)?->amount;
-        $ruleApplies = $ruleDiscountAmount !== null && $ruleDiscountAmount > 0;
-
-        if ($columnMayBeLeftAsIs && !$this->cartDiscountLedger->knows($cartId)) {
-            $this->couponManager->invalidateCurrentCoupons();
-            $couponsDiscount = $this->couponManager->getDiscount();
-
-            $totalDiscount = $ruleApplies
-                ? $this->cartDiscountLedger->nextTotal($cartId, $couponsDiscount, $ruleDiscountAmount)
-                : round($couponsDiscount, 2);
-        } else {
-            $totalDiscount = $ruleApplies
-                ? $this->cartDiscountLedger->nextTotal($cartId, $columnDiscount, $ruleDiscountAmount)
-                : $this->cartDiscountLedger->totalWithoutRule($cartId, $columnDiscount);
-        }
+        $totalDiscount = $this->resolveTotalDiscount(
+            (int) $cart->getId(),
+            $columnDiscount,
+            $this->cartDiscountCalculator->resolve($cart)?->amount,
+            $columnMayBeLeftAsIs
+        );
 
         if ($totalDiscount === null) {
             return;
         }
 
         //Propel decimal columns are typed string under Thelia 3
-        if (abs($columnDiscount - $totalDiscount) >= self::TOLERANCE) {
+        if (abs($columnDiscount - $totalDiscount) >= CartDiscountLedger::TOLERANCE) {
             $persistedCart->setDiscount((string) $totalDiscount)->save();
         }
 
         $cart->setDiscount((string) $totalDiscount);
         $session->getOrder()?->setDiscount((string) $totalDiscount);
+    }
+
+    /**
+     * The total to write in cart.discount, or null when there is nothing to write.
+     *
+     * Without a rule discount, only what the module knows it wrote is taken back: a discount
+     * put on the cart by something else stays, as the core leaves it. With one, where the core
+     * may have left the column as it was and nothing tells what the module wrote on it (a
+     * session that expired, a cart restored from its cookie), the coupons are what the column
+     * should hold, and the rule amount goes on top of them.
+     */
+    private function resolveTotalDiscount(int $cartId, float $columnDiscount, ?float $ruleDiscountAmount, bool $columnMayBeLeftAsIs): ?float
+    {
+        if ($ruleDiscountAmount === null || $ruleDiscountAmount <= 0) {
+            return $this->cartDiscountLedger->totalWithoutRule($cartId, $columnDiscount);
+        }
+
+        if (!$columnMayBeLeftAsIs || $this->cartDiscountLedger->knows($cartId)) {
+            return $this->cartDiscountLedger->nextTotal($cartId, $columnDiscount, $ruleDiscountAmount);
+        }
+
+        $this->couponManager->invalidateCurrentCoupons();
+
+        return $this->cartDiscountLedger->nextTotal($cartId, $this->couponManager->getDiscount(), $ruleDiscountAmount);
     }
 
     /**
@@ -278,7 +306,7 @@ final class CartDiscountListener implements EventSubscriberInterface, ResetInter
                 ->save();
             $event->stopPropagation();
         } catch (\Throwable $throwable) {
-            //Ne jamais bloquer la commande pour des frais de port offerts
+            //Never block the order for a free shipping
             Tlog::getInstance()->addError('QueryBuilder: free shipping rule not applied on the cart: ' . $throwable->getMessage());
         }
     }

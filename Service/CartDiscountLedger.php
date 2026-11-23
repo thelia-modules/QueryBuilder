@@ -33,7 +33,8 @@ final class CartDiscountLedger implements ResetInterface
 {
     public const SESSION_KEY = 'query_builder.cart_discount_ledger';
 
-    private const TOLERANCE = 0.001;
+    /** Two discounts closer than this are the same amount. */
+    public const TOLERANCE = 0.001;
 
     /** @var array<int, array{written: float, applied: float}> what was written by cart id, when no session holds it */
     private array $entriesWithoutSession = [];
