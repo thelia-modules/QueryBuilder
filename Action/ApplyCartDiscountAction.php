@@ -13,7 +13,8 @@ use QueryBuilder\Query\RuntimeContext;
  *
  * Parameters:
  *  - cart_discount_rate (float, optional): percentage off the cart products
- *    total (taxes included, shipping excluded)
+ *    total (taxes included, shipping excluded, without the products listed
+ *    under cart_discount.excluded_product_refs in the project dictionary)
  *  - cart_discount_free_shipping (bool, default false): sets the order
  *    postage to zero
  *

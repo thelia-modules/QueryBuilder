@@ -38,6 +38,9 @@
 # disabled_hooks: list of hook codes to remove from every context. The editor no
 #                 longer offers them (and drops them on save); rules already bound
 #                 in database keep resolving front-side.
+# cart_discount.excluded_product_refs: product refs left out of the ApplyCartDiscount
+#                 percentage base (service fees billed as product lines). Merging
+#                 overrides: union across active modules.
 
 contexts:
     GLOBAL: []

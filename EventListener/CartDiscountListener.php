@@ -6,6 +6,7 @@ namespace QueryBuilder\EventListener;
 
 use QueryBuilder\Query\RuntimeContext;
 use QueryBuilder\Service\CartDiscountResolutionService;
+use QueryBuilder\Service\DataDictionary;
 use QueryBuilder\Service\RuntimeContextFactory;
 use Symfony\Component\EventDispatcher\EventSubscriberInterface;
 use Symfony\Component\HttpFoundation\RequestStack;
@@ -54,6 +55,7 @@ final class CartDiscountListener implements EventSubscriberInterface
         private readonly RequestStack $requestStack,
         private readonly RuntimeContextFactory $runtimeContextFactory,
         private readonly CartDiscountResolutionService $cartDiscountResolutionService,
+        private readonly DataDictionary $dataDictionary,
     ) {
     }
 
@@ -97,7 +99,7 @@ final class CartDiscountListener implements EventSubscriberInterface
                 return;
             }
 
-            $productsTotal = $cart->getTaxedAmount($this->resolveDeliveryCountry($session), false);
+            $productsTotal = $this->getDiscountableTaxedAmount($cart, $this->resolveDeliveryCountry($session));
             $ruleDiscountAmount = round($productsTotal * $cartDiscount->rate / 100, 2);
 
             if ($ruleDiscountAmount <= 0) {
@@ -179,6 +181,24 @@ final class CartDiscountListener implements EventSubscriberInterface
             cartProductIds: array_values(array_unique($cartProductIds)),
             locale: $session->getLang()?->getLocale() ?? 'fr_FR',
         ));
+    }
+
+    private function getDiscountableTaxedAmount(Cart $cart, Country $country): float
+    {
+        $total = (float) $cart->getTaxedAmount($country, false);
+        $excludedProductRefs = $this->dataDictionary->getCartDiscountExcludedProductRefs();
+
+        if ($excludedProductRefs === []) {
+            return $total;
+        }
+
+        foreach ($cart->getCartItems() as $cartItem) {
+            if (\in_array($cartItem->getProduct()?->getRef(), $excludedProductRefs, true)) {
+                $total -= (float) $cartItem->getTotalRealTaxedPrice($country);
+            }
+        }
+
+        return max(0.0, $total);
     }
 
     private function resolveDeliveryCountry(Session $session): Country

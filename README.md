@@ -24,7 +24,7 @@ modules via les points d'extension ci-dessous.
 Le fichier de base est `Config/query_builder.yml` (tables core Thelia). Tout
 module **actif** peut exposer son propre `Config/query_builder.yml`, fusionné
 par-dessus (l'en-tête du fichier de base documente la syntaxe complète :
-`joins`, `fields`, `contexts`, `disabled`, `disabled_hooks`).
+`joins`, `fields`, `contexts`, `disabled`, `disabled_hooks`, `cart_discount`).
 
 Deux types de champs :
 
@@ -214,6 +214,18 @@ client éligible à la règle. Cas d'usage type : remplacer un coupon automatiqu
 cibles) — l'éligibilité est portée par les conditions de la **règle**. Si
 plusieurs règles s'appliquent : le meilleur taux gagne, les frais de port sont
 offerts dès qu'une règle les offre.
+
+Des produits peuvent être sortis de la base du pourcentage (frais de service,
+surcharges facturées comme des lignes produit) en listant leurs références dans
+le `Config/query_builder.yml` du projet ; les listes de tous les modules actifs
+s'additionnent :
+
+```yaml
+cart_discount:
+  excluded_product_refs: [REF_FRAIS_1, REF_FRAIS_2]
+```
+
+Ces lignes restent facturées, elles ne sont simplement pas remisées.
 
 Contrairement à `ApplyDiscount`, l'application est fournie par le module
 (`EventListener/CartDiscountListener`), via le canal discount core de Thelia
