@@ -44,8 +44,8 @@ use Thelia\Model\Event\AddressEvent;
  * amount it added is taken back; a discount put by something else is left alone.
  * Where the core may have left the column as it was, a rule applies and the
  * session knows nothing of the cart (it expired, the cart came back from its
- * cookie), the listener starts from the discount of the coupons, the value the
- * core would have written, read without applying any coupon.
+ * cookie), the listener compares the column with the discount of the coupons, read
+ * without applying any coupon, to tell an old rule amount (resolveTotalDiscount()).
  *
  * Not readonly: the carts adjusted while restored are remembered until the
  * session holds them, and forgotten between two requests of a long-running
@@ -154,7 +154,7 @@ final class CartDiscountListener implements EventSubscriberInterface, ResetInter
             $this->applyRuleDiscount($session, $cart, \in_array($eventName, self::COLUMN_MAY_BE_LEFT_AS_IS, true));
         } catch (\Throwable $throwable) {
             //Never block the cart for a discount
-            Tlog::getInstance()->addError('QueryBuilder: cart discount not applied: ' . $throwable->getMessage());
+            Tlog::getInstance()->error('QueryBuilder: cart discount not applied: {message}', ['message' => $throwable->getMessage()]);
         }
     }
 
@@ -186,7 +186,7 @@ final class CartDiscountListener implements EventSubscriberInterface, ResetInter
                 $this->applyRuleDiscount($session, $cart, true);
             }
         } catch (\Throwable $throwable) {
-            Tlog::getInstance()->addError('QueryBuilder: cart discount not applied on an adjusted cart: ' . $throwable->getMessage());
+            Tlog::getInstance()->error('QueryBuilder: cart discount not applied on an adjusted cart: {message}', ['message' => $throwable->getMessage()]);
         }
     }
 
@@ -203,6 +203,9 @@ final class CartDiscountListener implements EventSubscriberInterface, ResetInter
      * The core prices that cart on the same event, and reads the cart of the session while
      * it does, which hands it out again: the nested dispatches run before the core writes
      * the column. The cart is priced on the outermost one only, once the core has written.
+     * A dispatch interrupted between 255 and 1 (an exception, a listener stopping it) leaves
+     * the depth above zero for the rest of the request: restored carts are then not priced
+     * by the module until reset() (between two requests).
      */
     public function updateDiscountOfACartAdjustedWhileRestored(CartEvent $event): void
     {
@@ -222,7 +225,7 @@ final class CartDiscountListener implements EventSubscriberInterface, ResetInter
                 $this->applyRuleDiscount($session, $event->getCart(), true);
             }
         } catch (\Throwable $throwable) {
-            Tlog::getInstance()->addError('QueryBuilder: cart discount not applied on a restored cart: ' . $throwable->getMessage());
+            Tlog::getInstance()->error('QueryBuilder: cart discount not applied on a restored cart: {message}', ['message' => $throwable->getMessage()]);
         }
     }
 
@@ -260,8 +263,12 @@ final class CartDiscountListener implements EventSubscriberInterface, ResetInter
      * Without a rule discount, only what the module knows it wrote is taken back: a discount
      * put on the cart by something else stays, as the core leaves it. With one, where the core
      * may have left the column as it was and nothing tells what the module wrote on it (a
-     * session that expired, a cart restored from its cookie), the coupons are what the column
-     * should hold, and the rule amount goes on top of them.
+     * session that expired, a cart restored from its cookie), what the column holds beyond the
+     * coupons is read as an old rule amount when it reaches the rule amount, and replaced; a
+     * discount another module put at least as large as the rule amount is read the same way,
+     * and the rule amount is then missing from the cart (known limit). So is an old rule
+     * amount that differs from the current one (the rate or the cart changed meanwhile): a
+     * larger one leaves its excess, a smaller one is kept under the new amount (known limit).
      */
     private function resolveTotalDiscount(int $cartId, float $columnDiscount, ?float $ruleDiscountAmount, bool $columnMayBeLeftAsIs): ?float
     {
@@ -273,9 +280,17 @@ final class CartDiscountListener implements EventSubscriberInterface, ResetInter
             return $this->cartDiscountLedger->nextTotal($cartId, $columnDiscount, $ruleDiscountAmount);
         }
 
+        //An old rule amount, if the column holds one, is what it holds beyond the coupons, at
+        //least the rule amount: it is replaced. A discount another module put, smaller than the
+        //rule amount, is kept. One at least as large cannot be told from an old rule amount.
         $this->couponManager->invalidateCurrentCoupons();
+        $baseDiscount = $columnDiscount;
 
-        return $this->cartDiscountLedger->nextTotal($cartId, $this->couponManager->getDiscount(), $ruleDiscountAmount);
+        if ($columnDiscount - $this->couponManager->getDiscount() >= $ruleDiscountAmount - CartDiscountLedger::TOLERANCE) {
+            $baseDiscount = $columnDiscount - $ruleDiscountAmount;
+        }
+
+        return $this->cartDiscountLedger->nextTotal($cartId, $baseDiscount, $ruleDiscountAmount);
     }
 
     /**
@@ -307,7 +322,7 @@ final class CartDiscountListener implements EventSubscriberInterface, ResetInter
             $event->stopPropagation();
         } catch (\Throwable $throwable) {
             //Never block the order for a free shipping
-            Tlog::getInstance()->addError('QueryBuilder: free shipping rule not applied on the cart: ' . $throwable->getMessage());
+            Tlog::getInstance()->error('QueryBuilder: free shipping rule not applied on the cart: {message}', ['message' => $throwable->getMessage()]);
         }
     }
 
@@ -323,7 +338,7 @@ final class CartDiscountListener implements EventSubscriberInterface, ResetInter
 
             $this->deliveryModuleOptionPostageClearer->clear($event->getDeliveryModuleOptions());
         } catch (\Throwable $throwable) {
-            Tlog::getInstance()->addError('QueryBuilder: free shipping rule not applied on the delivery options: ' . $throwable->getMessage());
+            Tlog::getInstance()->error('QueryBuilder: free shipping rule not applied on the delivery options: {message}', ['message' => $throwable->getMessage()]);
         }
     }
 
@@ -343,7 +358,7 @@ final class CartDiscountListener implements EventSubscriberInterface, ResetInter
             $event->setOrder($order);
             $event->stopPropagation();
         } catch (\Throwable $throwable) {
-            Tlog::getInstance()->addError('QueryBuilder: free shipping rule not applied on the order: ' . $throwable->getMessage());
+            Tlog::getInstance()->error('QueryBuilder: free shipping rule not applied on the order: {message}', ['message' => $throwable->getMessage()]);
         }
     }
 

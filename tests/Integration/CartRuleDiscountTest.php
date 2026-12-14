@@ -15,6 +15,7 @@ use QueryBuilder\QueryBuilder;
 use QueryBuilder\Service\CartDiscountCalculator;
 use QueryBuilder\Service\CartDiscountLedger;
 use QueryBuilder\Service\CartDiscountResolutionService;
+use QueryBuilder\Tests\Support\CapturingTlogDestination;
 use Symfony\Component\HttpFoundation\RequestStack;
 use Thelia\Condition\ConditionCollection;
 use Thelia\Condition\ConditionFactory;
@@ -32,9 +33,11 @@ use Thelia\Domain\Catalog\Quantity\QuantityDecision;
 use Thelia\Domain\Catalog\Quantity\QuantityRule;
 use Thelia\Model\CartItemQuery;
 use Thelia\Domain\Promotion\Coupon\Service\CouponManager;
+use Thelia\Log\Tlog;
 use Thelia\Model\Cart;
 use Thelia\Model\CartQuery;
 use Thelia\Model\Coupon;
+use Thelia\Model\CouponQuery;
 use Thelia\Model\Currency;
 use Thelia\Model\ModuleQuery;
 use Thelia\Model\Order;
@@ -78,6 +81,10 @@ final class CartRuleDiscountTest extends ActionIntegrationTestCase
         $this->session()->setConsumedCoupons([]);
         $this->session()->remove(CartDiscountLedger::SESSION_KEY);
         $this->getService(CouponManager::class)->invalidateCurrentCoupons();
+
+        // The core prices the coupons again before the order only when one can explain the
+        // discount, automatic promotions included: the cases without a coupon rely on none.
+        self::assertSame(0, CouponQuery::create()->filterByTriggerMode(Coupon::TRIGGER_MODE_AUTOMATIC)->count(), 'the test database holds no automatic promotion');
     }
 
     #[Test]
@@ -87,6 +94,9 @@ final class CartRuleDiscountTest extends ActionIntegrationTestCase
         $cart = $this->cartWithAProduct();
 
         self::assertEqualsWithDelta($this->ruleAmount($cart), $this->discountOf($cart), 0.001);
+        // Worked out apart from the calculator: 10 % of the products total taxes included,
+        // the catalog price (100) and the 20 % tax of the fixture tax rule (120).
+        self::assertEqualsWithDelta(12.0, $this->discountOf($cart), 0.001);
     }
 
     #[Test]
@@ -234,9 +244,112 @@ final class CartRuleDiscountTest extends ActionIntegrationTestCase
         $this->session()->set(Session::SESSION_CART_ID_NAME, $cart->getId());
         self::assertSame([(int) $cart->getId() => true], $flagged->getValue($listener));
 
+        $depth = new \ReflectionProperty(CartDiscountListener::class, 'cartHandOutDepth');
+        $listener->enterCartHandOut();
+        self::assertSame(1, $depth->getValue($listener), 'a hand-out the dispatch never closed');
+
         $listener->reset();
 
         self::assertSame([], $flagged->getValue($listener));
+        self::assertSame(0, $depth->getValue($listener));
+    }
+
+    /**
+     * Session lost, a rule applies, the core priced the coupons again: nothing but the
+     * coupons in the column. Case (a).
+     */
+    #[Test]
+    public function onceTheSessionIsLostTheRuleIsAddedToTheCouponsTheCoreWrote(): void
+    {
+        $this->automaticPromotion(5.0);
+        $this->cartDiscountRule();
+        $cart = $this->cartWithAProduct();
+        $expected = 5.0 + $this->ruleAmount($cart);
+
+        $this->sessionLost();
+
+        self::assertEqualsWithDelta($expected, $this->discountWhenTheOrderIsCreated(), 0.001);
+    }
+
+    /**
+     * Session lost, a rule applies, another module put less than the rule amount: it is
+     * kept and the rule is added. Case (c), smaller than the rule.
+     *
+     * Known limit, kept on purpose: an old rule amount smaller than the current one (the
+     * rate or the cart changed while the session was lost) reads the same, and stays under
+     * the new amount.
+     */
+    #[Test]
+    public function onceTheSessionIsLostASmallerForeignDiscountIsKept(): void
+    {
+        $this->cartDiscountRule();
+        $cart = $this->cartWithAProduct();
+        $ruleAmount = $this->ruleAmount($cart);
+
+        $this->reloaded($cart)->setDiscount('8')->save();
+        $this->sessionLost();
+
+        self::assertEqualsWithDelta(8.0 + $ruleAmount, $this->discountWhenTheOrderIsCreated(), 0.001);
+    }
+
+    /**
+     * Session lost, the column holds an old rule amount and a foreign discount: the old
+     * amount is replaced, the foreign one kept. Case (d).
+     */
+    #[Test]
+    public function onceTheSessionIsLostTheOldRuleAmountIsReplacedAndTheForeignDiscountKept(): void
+    {
+        $this->cartDiscountRule();
+        $cart = $this->cartWithAProduct();
+        $ruleAmount = $this->ruleAmount($cart);
+
+        $this->reloaded($cart)->setDiscount((string) ($ruleAmount + 8.0))->save();
+        $this->sessionLost();
+
+        self::assertEqualsWithDelta(8.0 + $ruleAmount, $this->discountWhenTheOrderIsCreated(), 0.001);
+    }
+
+    /**
+     * Known limit, kept on purpose: once the session is lost, a foreign discount at least as
+     * large as the rule amount cannot be told from an old rule amount, and the rule amount is
+     * taken out of it. The foreign discount is kept, the rule is missing. An old rule amount
+     * larger than the current one reads the same, and keeps its excess.
+     */
+    #[Test]
+    public function onceTheSessionIsLostAForeignDiscountAtLeastTheRuleAmountIsReadAsAnOldRuleAmount(): void
+    {
+        $this->cartDiscountRule();
+        $cart = $this->cartWithAProduct();
+
+        $this->reloaded($cart)->setDiscount('30')->save();
+        $this->sessionLost();
+
+        self::assertEqualsWithDelta(30.0, $this->discountWhenTheOrderIsCreated(), 0.001);
+    }
+
+    #[Test]
+    public function aFailureIsLoggedWithItsCauseAndLeavesTheCartAlone(): void
+    {
+        $failingCart = new class extends Cart {
+            public function getId(): ?int
+            {
+                throw new \RuntimeException('the cart cannot be read');
+            }
+        };
+        $log = Tlog::getInstance();
+        $log->setLevel(Tlog::ERROR)->setFiles('*')->setDestinations(CapturingTlogDestination::class);
+        CapturingTlogDestination::$lines = [];
+
+        try {
+            $this->getService(CartDiscountListener::class)->updateCartDiscount(new CartEvent($failingCart), TheliaEvents::CART_ADDITEM);
+            $lines = CapturingTlogDestination::$lines;
+        } finally {
+            // The next reader gets a logger configured from the shop again.
+            (new \ReflectionProperty(Tlog::class, 'instance'))->setValue(null, null);
+        }
+
+        self::assertCount(1, $lines);
+        self::assertStringContainsString('QueryBuilder: cart discount not applied: the cart cannot be read', $lines[0]);
     }
 
     #[Test]
