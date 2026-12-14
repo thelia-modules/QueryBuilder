@@ -116,7 +116,24 @@ final class CartDiscountLedger implements ResetInterface
 
         $entries = $session->get(self::SESSION_KEY, []);
 
-        return \is_array($entries) ? $entries : [];
+        if (!\is_array($entries)) {
+            return [];
+        }
+
+        //An entry of another shape (a format change, a tampered session) is no knowledge. A
+        //session store that does not keep the number types hands a whole amount back as an integer.
+        $known = [];
+
+        foreach ($entries as $cartId => $entry) {
+            $written = \is_array($entry) ? ($entry['written'] ?? null) : null;
+            $applied = \is_array($entry) ? ($entry['applied'] ?? null) : null;
+
+            if ((\is_int($written) || \is_float($written)) && (\is_int($applied) || \is_float($applied))) {
+                $known[(int) $cartId] = ['written' => (float) $written, 'applied' => (float) $applied];
+            }
+        }
+
+        return $known;
     }
 
     /**

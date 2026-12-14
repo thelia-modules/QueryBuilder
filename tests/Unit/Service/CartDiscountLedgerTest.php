@@ -54,7 +54,7 @@ final class CartDiscountLedgerTest extends TestCase
     }
 
     #[Test]
-    public function cartsAreTrackedSeparatelyAndTotalsAreRoundedToCents(): void
+    public function totalsAreRoundedToCents(): void
     {
         $ledger = new CartDiscountLedger();
 
@@ -121,6 +121,29 @@ final class CartDiscountLedgerTest extends TestCase
 
         //A 15 coupon replaced the 10 one: the truth would be 20
         self::assertSame(15.0, $ledger->nextTotal(1, 15.0, 5.0));
+    }
+
+    #[Test]
+    public function aMalformedSessionEntryIsIgnored(): void
+    {
+        $requestStack = $this->requestStackWithAStartedSession();
+        $requestStack->getCurrentRequest()?->getSession()->set(CartDiscountLedger::SESSION_KEY, [1 => ['written' => 15.0], 2 => 'garbage']);
+        $ledger = new CartDiscountLedger($requestStack);
+
+        self::assertFalse($ledger->knows(1));
+        self::assertNull($ledger->totalWithoutRule(1, 15.0));
+        self::assertSame(25.0, $ledger->nextTotal(1, 15.0, 10.0), 'nothing known: the column is taken as it is');
+    }
+
+    #[Test]
+    public function wholeAmountsReadBackAsIntegersAreStillKnown(): void
+    {
+        $requestStack = $this->requestStackWithAStartedSession();
+        $requestStack->getCurrentRequest()?->getSession()->set(CartDiscountLedger::SESSION_KEY, [1 => ['written' => 15, 'applied' => 10]]);
+        $ledger = new CartDiscountLedger($requestStack);
+
+        self::assertTrue($ledger->knows(1));
+        self::assertSame(15.0, $ledger->nextTotal(1, 15.0, 10.0));
     }
 
     #[Test]
