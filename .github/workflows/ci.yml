@@ -106,14 +106,12 @@ jobs:
 
       - name: Add the module from the checkout and install the shop dependencies
         working-directory: ${{ env.SHOP_DIR }}
-        # The fresh shop locks thecodingmachine/safe at v3 while the bundle needs ^2.5:
-        # --with-all-dependencies allows the downgrade. The shop has no committed lock
-        # file, so one `update` resolves everything at once.
+        # The shop has no committed lock file, so one `update` resolves everything at once.
         run: |
           composer config repositories.query-builder-module path "$GITHUB_WORKSPACE/module"
           composer require --no-update --no-scripts --no-audit "thelia/query-builder-module:@dev"
           composer require --no-update --no-scripts --no-audit --dev "phpunit/phpunit:^11.5"
-          composer update --with-all-dependencies --no-interaction --no-progress --prefer-dist
+          composer update --no-interaction --no-progress --prefer-dist
 
       - name: Check that the core, its schema and its configuration are consistent
         working-directory: ${{ env.SHOP_DIR }}

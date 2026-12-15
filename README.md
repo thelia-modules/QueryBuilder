@@ -15,12 +15,10 @@ Thelia 2 shops use the 1.x line, maintained on the [`thelia2`](https://github.co
 ## Installation
 
 ```bash
-composer require thelia/query-builder-module --with-all-dependencies
+composer require thelia/query-builder-module
 php Thelia module:activate QueryBuilder
 php bin/console cache:clear
 ```
-
-`--with-all-dependencies` is needed on a fresh Thelia 3 shop: its lock file pins `thecodingmachine/safe` at v3, while `openstudio/query-builder-bundle` 1.1 requires `^2.5`. Composer downgrades the package (every other user of it in the shop accepts v2).
 
 Symfony Flex registers the bundle in `config/bundles.php`. If the condition editor stays empty in the back-office, check that the file contains `OpenStudio\QueryBuilderBundle\OpenStudioQueryBuilderBundle::class => ['all' => true]`.
 
