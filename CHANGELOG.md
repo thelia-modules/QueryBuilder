@@ -6,10 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [2.5.0] 2026-12-15
 
+### Upgrade
+- `Config/update/2.5.0.sql` creates the table `query_builder_cart_discount`; it runs when the module is refreshed (`php Thelia module:refresh`) and can be replayed.
+- A cart that still carries a rule amount written by 2.3.0 or 2.4.0 has no row in that table. If its next step after the upgrade is the payment, without any cart change or checkout selection in between, and no coupon applies to it, the rule amount is added a second time on that order.
+
 ### Fixed
 - The cart discount of an ApplyCartDiscount rule is no longer lost on Thelia 3.4: it is added back wherever the core prices the coupons again, that is on the choice of the delivery module and of the addresses, the switch of sale unit, the lines repriced or removed by the core, the lines adjusted to their combination, the VAT number check, and right before the order is created (`ORDER_PAY`), so the order carries it.
-- The rule amount is no longer counted twice by a later request: what was written last is kept in the session of the visitor instead of the request. A discount the module did not write (a coupon, another module) is left as it is, as the core does.
-- Where the core may leave the discount as it is (`ORDER_PAY`, VAT number check, a cart adjusted while restored) and the session knows nothing of the cart (it expired, the cart came back from its cookie), what the cart holds beyond the coupons is read as an old rule amount when it reaches the current rule amount, and replaced. Known limits of that case: a discount of another module at least as large as the rule amount is read the same way, and the rule amount is then missing; an old rule amount that differs from the current one (the rate or the cart changed meanwhile) leaves its excess, or stays under the new amount; a rule turned off meanwhile leaves its amount.
+- The rule amount is no longer counted twice by a later request: what was written last is kept with the cart, in the new table `query_builder_cart_discount` (one row per cart, deleted with it), instead of the request. A discount the module did not write (a coupon, another module) is left as it is, as the core does.
+- A visitor whose session expired and whose cart came back from its cookie keeps the right discount where the core leaves it as it is (`ORDER_PAY`, VAT number check): a rate changed meanwhile replaces the old amount, a rule turned off takes its amount back, and a discount another module wrote is kept whatever its size.
+- The rule amount is no longer dropped when the core prices the coupons outside any event, which the checkout summary of the Flexy theme asks for on a new session or when the VAT exemption of the cart changes: a visitor back with the cart cookie alone saw the cart page without the rule discount until the next cart change. The module follows the save of the cart of the session (`propel.pre.update.cart`) and puts its amount in the value being written.
+- The cart discount listener asks `Session::isUsable()` when the core has it (the 3.4 branch after 3.4.3 opens the session at its first write only), as the core coupon action does: a cart adjusted while it is restored for a visitor back with the cart cookie alone is no longer skipped.
 - A failure to apply the discount is logged with its cause.
 - The amount of a rule that no longer applies (turned off, conditions no longer met) is taken back from the cart, including on a cart whose lines were adjusted while it was restored.
 - The current discount is read from the cart as the core wrote it, even when Propel pools no instances (a Messenger worker).
