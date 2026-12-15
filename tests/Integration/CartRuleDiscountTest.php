@@ -10,10 +10,11 @@ use QueryBuilder\Action\ApplyCartDiscountAction;
 use QueryBuilder\Enum\Context;
 use QueryBuilder\EventListener\CartDiscountListener;
 use QueryBuilder\Model\QueryBuilderAction;
+use QueryBuilder\Model\QueryBuilderActionQuery;
+use QueryBuilder\Model\QueryBuilderCartDiscountQuery;
 use QueryBuilder\Model\QueryBuilderRule;
 use QueryBuilder\QueryBuilder;
 use QueryBuilder\Service\CartDiscountCalculator;
-use QueryBuilder\Service\CartDiscountLedger;
 use QueryBuilder\Service\CartDiscountResolutionService;
 use QueryBuilder\Tests\Support\CapturingTlogDestination;
 use Symfony\Component\HttpFoundation\RequestStack;
@@ -77,9 +78,8 @@ final class CartRuleDiscountTest extends ActionIntegrationTestCase
 
         $this->currency = $this->factory->currency();
 
-        // Each test starts on an empty session: no coupon, no cart discount bookkeeping.
+        // Each test starts on a session without coupon.
         $this->session()->setConsumedCoupons([]);
-        $this->session()->remove(CartDiscountLedger::SESSION_KEY);
         $this->getService(CouponManager::class)->invalidateCurrentCoupons();
 
         // The core prices the coupons again before the order only when one can explain the
@@ -154,9 +154,8 @@ final class CartRuleDiscountTest extends ActionIntegrationTestCase
     }
 
     /**
-     * The session that remembered the rule amount expired, the cart came back with its
-     * discount (persistent cart cookie): the column cannot be trusted where the core may
-     * leave it as it is.
+     * The session expired, the cart came back with its discount (persistent cart cookie):
+     * what the module wrote is known from the cart, where the core leaves the column as it is.
      */
     #[Test]
     public function theRuleDiscountIsNotCountedTwiceOnceTheSessionIsLost(): void
@@ -179,7 +178,7 @@ final class CartRuleDiscountTest extends ActionIntegrationTestCase
 
         $this->sessionLost();
         // The point as the module hears it: the core check itself needs an address and a verifier.
-        $this->getService(CartDiscountListener::class)->updateCartDiscount(new Event(), TheliaEvents::VAT_NUMBER_VERIFIED);
+        $this->getService(CartDiscountListener::class)->updateCartDiscount(new Event());
 
         self::assertEqualsWithDelta($expected, $this->discountOf($cart), 0.001);
     }
@@ -256,7 +255,7 @@ final class CartRuleDiscountTest extends ActionIntegrationTestCase
 
     /**
      * Session lost, a rule applies, the core priced the coupons again: nothing but the
-     * coupons in the column. Case (a).
+     * coupons in the column.
      */
     #[Test]
     public function onceTheSessionIsLostTheRuleIsAddedToTheCouponsTheCoreWrote(): void
@@ -272,12 +271,8 @@ final class CartRuleDiscountTest extends ActionIntegrationTestCase
     }
 
     /**
-     * Session lost, a rule applies, another module put less than the rule amount: it is
-     * kept and the rule is added. Case (c), smaller than the rule.
-     *
-     * Known limit, kept on purpose: an old rule amount smaller than the current one (the
-     * rate or the cart changed while the session was lost) reads the same, and stays under
-     * the new amount.
+     * Session lost, another module rewrote the column with less than the rule amount: its
+     * discount is kept and the rule is added.
      */
     #[Test]
     public function onceTheSessionIsLostASmallerForeignDiscountIsKept(): void
@@ -293,38 +288,135 @@ final class CartRuleDiscountTest extends ActionIntegrationTestCase
     }
 
     /**
-     * Session lost, the column holds an old rule amount and a foreign discount: the old
-     * amount is replaced, the foreign one kept. Case (d).
+     * Session lost, another module rewrote the column with more than the rule amount: what
+     * the module wrote is known from the cart, so that discount is not taken for an old rule
+     * amount.
      */
     #[Test]
-    public function onceTheSessionIsLostTheOldRuleAmountIsReplacedAndTheForeignDiscountKept(): void
+    public function onceTheSessionIsLostAForeignDiscountAtLeastTheRuleAmountIsKeptAndTheRuleAdded(): void
+    {
+        $this->cartDiscountRule();
+        $cart = $this->cartWithAProduct();
+        $ruleAmount = $this->ruleAmount($cart);
+
+        $this->reloaded($cart)->setDiscount('30')->save();
+        $this->sessionLost();
+
+        self::assertEqualsWithDelta(30.0 + $ruleAmount, $this->discountWhenTheOrderIsCreated(), 0.001);
+    }
+
+    #[Test]
+    public function onceTheSessionIsLostARuleAmountThatGrewReplacesTheOldOne(): void
+    {
+        $rule = $this->cartDiscountRule();
+        $cart = $this->cartWithAProduct();
+        $oldAmount = $this->ruleAmount($cart);
+
+        $this->changeTheRateOf($rule, 2 * self::CART_DISCOUNT_RATE);
+        $this->sessionLost();
+
+        self::assertEqualsWithDelta(2 * $oldAmount, $this->discountWhenTheOrderIsCreated(), 0.001);
+    }
+
+    #[Test]
+    public function onceTheSessionIsLostARuleAmountThatShrankReplacesTheOldOne(): void
+    {
+        $rule = $this->cartDiscountRule();
+        $cart = $this->cartWithAProduct();
+        $oldAmount = $this->ruleAmount($cart);
+
+        $this->changeTheRateOf($rule, self::CART_DISCOUNT_RATE / 2);
+        $this->sessionLost();
+
+        self::assertEqualsWithDelta($oldAmount / 2, $this->discountWhenTheOrderIsCreated(), 0.001);
+    }
+
+    #[Test]
+    public function onceTheSessionIsLostARuleTurnedOffTakesItsAmountBack(): void
+    {
+        $rule = $this->cartDiscountRule();
+        $cart = $this->cartWithAProduct();
+        self::assertGreaterThan(0.0, $this->discountOf($cart));
+
+        $rule->setActivate(0)->save();
+        $this->sessionLost();
+
+        self::assertEqualsWithDelta(0.0, $this->discountWhenTheOrderIsCreated(), 0.001);
+    }
+
+    /**
+     * Known limit, kept on purpose: an amount something else added on top of the total the
+     * module wrote, on a point the module does not hear, cannot be told from a column the
+     * core rewrote, and the rule amount is added once more where the core leaves the column
+     * as it is.
+     */
+    #[Test]
+    public function anAmountAddedOnTopOfTheTotalWrittenIsReadAsARewrittenColumn(): void
     {
         $this->cartDiscountRule();
         $cart = $this->cartWithAProduct();
         $ruleAmount = $this->ruleAmount($cart);
 
         $this->reloaded($cart)->setDiscount((string) ($ruleAmount + 8.0))->save();
-        $this->sessionLost();
+        $this->newRequest();
 
-        self::assertEqualsWithDelta(8.0 + $ruleAmount, $this->discountWhenTheOrderIsCreated(), 0.001);
+        self::assertEqualsWithDelta(8.0 + 2 * $ruleAmount, $this->discountWhenTheOrderIsCreated(), 0.001);
+    }
+
+    #[Test]
+    public function whatWasWrittenIsKeptWithTheCart(): void
+    {
+        $this->automaticPromotion(5.0);
+        $this->cartDiscountRule();
+        $cart = $this->cartWithAProduct();
+        $ruleAmount = $this->ruleAmount($cart);
+
+        $entry = QueryBuilderCartDiscountQuery::create()->findPk($cart->getId());
+
+        self::assertNotNull($entry);
+        self::assertEqualsWithDelta(5.0 + $ruleAmount, (float) $entry->getWritten(), 0.001);
+        self::assertEqualsWithDelta($ruleAmount, (float) $entry->getApplied(), 0.001);
+    }
+
+    #[Test]
+    public function aRuleThatNoLongerAppliesLeavesNothingWithTheCart(): void
+    {
+        $rule = $this->cartDiscountRule();
+        $cart = $this->cartWithAProduct();
+        self::assertNotNull(QueryBuilderCartDiscountQuery::create()->findPk($cart->getId()));
+
+        $rule->setActivate(0)->save();
+        $this->newRequest();
+        $this->discountWhenTheOrderIsCreated();
+
+        self::assertNull(QueryBuilderCartDiscountQuery::create()->findPk($cart->getId()));
     }
 
     /**
-     * Known limit, kept on purpose: once the session is lost, a foreign discount at least as
-     * large as the rule amount cannot be told from an old rule amount, and the rule amount is
-     * taken out of it. The foreign discount is kept, the rule is missing. An old rule amount
-     * larger than the current one reads the same, and keeps its excess.
+     * The core copies a cart at sign-in and deletes the one it copied: the copy starts
+     * without a discount, and without anything of the rule.
      */
     #[Test]
-    public function onceTheSessionIsLostAForeignDiscountAtLeastTheRuleAmountIsReadAsAnOldRuleAmount(): void
+    public function aDuplicatedCartIsDiscountedOnce(): void
     {
         $this->cartDiscountRule();
         $cart = $this->cartWithAProduct();
+        $cartId = $cart->getId();
+        self::assertNotNull(QueryBuilderCartDiscountQuery::create()->findPk($cartId));
 
-        $this->reloaded($cart)->setDiscount('30')->save();
-        $this->sessionLost();
+        $copy = $this->reloaded($cart)->duplicate('token-of-the-copy', null, $this->currency, $this->dispatcher);
 
-        self::assertEqualsWithDelta(30.0, $this->discountWhenTheOrderIsCreated(), 0.001);
+        self::assertInstanceOf(Cart::class, $copy);
+        self::assertNull(CartQuery::create()->findPk($cartId), 'the core deleted the cart it copied');
+        self::assertNull(QueryBuilderCartDiscountQuery::create()->findPk($cartId), 'what was written on it went with it');
+        self::assertNull(QueryBuilderCartDiscountQuery::create()->findPk($copy->getId()));
+        self::assertEqualsWithDelta(0.0, $this->discountOf($copy), 0.001);
+
+        $this->session()->setSessionCart($copy);
+        $copy->clearCartItems();
+        $this->dispatch(new CartEvent($copy), TheliaEvents::CART_LINES_REPRICED);
+
+        self::assertEqualsWithDelta($this->ruleAmount($copy), $this->discountOf($copy), 0.001);
     }
 
     #[Test]
@@ -341,7 +433,7 @@ final class CartRuleDiscountTest extends ActionIntegrationTestCase
         CapturingTlogDestination::$lines = [];
 
         try {
-            $this->getService(CartDiscountListener::class)->updateCartDiscount(new CartEvent($failingCart), TheliaEvents::CART_ADDITEM);
+            $this->getService(CartDiscountListener::class)->updateCartDiscount(new CartEvent($failingCart));
             $lines = CapturingTlogDestination::$lines;
         } finally {
             // The next reader gets a logger configured from the shop again.
@@ -396,18 +488,22 @@ final class CartRuleDiscountTest extends ActionIntegrationTestCase
      */
     private function newRequest(): void
     {
-        $this->getService(CartDiscountLedger::class)->reset();
         $this->getService(CartDiscountResolutionService::class)->reset();
         $this->getService(CouponManager::class)->invalidateCurrentCoupons();
     }
 
     /**
-     * A new request in a new session that holds the same cart: nothing is left of what the
-     * module wrote, but the discount column.
+     * A new request in a new session: nothing is left of the old one, and the cart came back
+     * from its cookie.
      */
     private function sessionLost(): void
     {
-        $this->session()->remove(CartDiscountLedger::SESSION_KEY);
+        $session = $this->session();
+        $cartId = $session->get(Session::SESSION_CART_ID_NAME);
+        self::assertNotNull($cartId);
+
+        $session->clear();
+        $session->set(Session::SESSION_CART_ID_NAME, $cartId);
         $this->newRequest();
     }
 
@@ -539,6 +635,13 @@ final class CartRuleDiscountTest extends ActionIntegrationTestCase
         $action->save();
 
         return $rule;
+    }
+
+    private function changeTheRateOf(QueryBuilderRule $rule, float $rate): void
+    {
+        $action = QueryBuilderActionQuery::create()->findOneByRuleId($rule->getId());
+        self::assertNotNull($action);
+        $action->setParameters(json_encode(['cart_discount_rate' => $rate], \JSON_THROW_ON_ERROR))->save();
     }
 
     private function automaticPromotion(float $amount): Coupon

@@ -73,5 +73,18 @@
         <behavior name="timestampable" />
     </table>
 
+    <!-- What the module last wrote in cart.discount, kept as long as the cart -->
+    <table name="query_builder_cart_discount" namespace="QueryBuilder\Model">
+        <column name="cart_id" primaryKey="true" required="true" type="INTEGER" />
+        <!-- the total left in cart.discount -->
+        <column defaultValue="0.000000" name="written" required="true" scale="6" size="16" type="DECIMAL" />
+        <!-- the part of the rule in that total -->
+        <column defaultValue="0.000000" name="applied" required="true" scale="6" size="16" type="DECIMAL" />
+        <foreign-key foreignTable="cart" name="fk_query_builder_cart_discount_cart_id" onDelete="CASCADE" onUpdate="RESTRICT">
+            <reference foreign="id" local="cart_id" />
+        </foreign-key>
+        <behavior name="timestampable" />
+    </table>
+
     <external-schema filename="local/config/schema.xml" referenceOnly="true" />
 </database>

@@ -58,6 +58,7 @@ class QueryBuilder extends BaseModule
         $con ??= Propel::getConnection();
 
         // Children first: the foreign keys would refuse the parent while they are there.
+        $con->exec('DROP TABLE IF EXISTS `query_builder_cart_discount`');
         $con->exec('DROP TABLE IF EXISTS `query_builder_suggestion`');
         $con->exec('DROP TABLE IF EXISTS `query_builder_action`');
         $con->exec('DROP TABLE IF EXISTS `query_builder_rule`');

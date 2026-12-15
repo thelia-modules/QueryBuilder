@@ -4,9 +4,8 @@ declare(strict_types=1);
 
 namespace QueryBuilder\Service;
 
-use Symfony\Component\HttpFoundation\RequestStack;
-use Symfony\Component\HttpFoundation\Session\SessionInterface;
-use Symfony\Contracts\Service\ResetInterface;
+use QueryBuilder\Model\QueryBuilderCartDiscount;
+use QueryBuilder\Model\QueryBuilderCartDiscountQuery;
 
 /**
  * Anti-accumulation bookkeeping of the cart rule discount, per cart.
@@ -20,47 +19,37 @@ use Symfony\Contracts\Service\ResetInterface;
  * subtracted before the new one is added; any other value means an absolute write
  * already dropped it.
  *
- * What was written is kept in the session of the visitor, for the cart written last
- * only, so that the next request knows it too. Without a started session (a command,
- * a stateless call), it is kept for the request only. A session that expired takes it
- * along while the cart and its discount remain: knows() then says nothing is known.
+ * What was written is kept in a row of the cart (query_builder_cart_discount), which
+ * lives as long as the cart and goes with it: a visitor whose session expired and whose
+ * cart came back from its cookie is known like any other. A cart without a row holds
+ * nothing of the rule. A cart not saved yet has no row.
  *
  * The column is taken as untouched when it holds the total written last, to the cent:
  * coupons rewritten by the core to exactly that total (a 15 coupon replacing a 10 coupon
  * plus a 5 rule amount) are read as untouched, and the rule amount is taken off them.
+ * The other way round, an amount something else added on top of that total is read as a
+ * rewritten column, and the rule amount is added once more.
  */
-final class CartDiscountLedger implements ResetInterface
+final readonly class CartDiscountLedger
 {
-    public const SESSION_KEY = 'query_builder.cart_discount_ledger';
-
     /** Two discounts closer than this are the same amount. */
     public const TOLERANCE = 0.001;
-
-    /** @var array<int, array{written: float, applied: float}> what was written by cart id, when no session holds it */
-    private array $entriesWithoutSession = [];
-
-    public function __construct(
-        private readonly ?RequestStack $requestStack = null,
-    ) {
-    }
 
     /** The total to write in cart.discount, given the current column value and the rule amount. */
     public function nextTotal(int $cartId, float $currentDiscount, float $ruleAmount): float
     {
-        $entries = $this->entries();
-        $baseDiscount = $this->withoutTheLastRuleAmount($entries[$cartId] ?? null, $currentDiscount) ?? $currentDiscount;
+        $entry = $this->entryOf($cartId);
+        $baseDiscount = $this->withoutTheLastRuleAmount($entry, $currentDiscount) ?? $currentDiscount;
         $totalDiscount = round($baseDiscount + $ruleAmount, 2);
 
-        //A session holds one cart at a time: the entries of the carts it held before go
-        $this->store([$cartId => ['written' => $totalDiscount, 'applied' => $ruleAmount]]);
+        if ($cartId > 0) {
+            ($entry ?? (new QueryBuilderCartDiscount())->setCartId($cartId))
+                ->setWritten((string) $totalDiscount)
+                ->setApplied((string) $ruleAmount)
+                ->save();
+        }
 
         return $totalDiscount;
-    }
-
-    /** Whether what was last written on this cart is known, by this request or by the session. */
-    public function knows(int $cartId): bool
-    {
-        return isset($this->entries()[$cartId]);
     }
 
     /**
@@ -69,94 +58,29 @@ final class CartDiscountLedger implements ResetInterface
      */
     public function totalWithoutRule(int $cartId, float $currentDiscount): ?float
     {
-        $entries = $this->entries();
-        $entry = $entries[$cartId] ?? null;
+        $entry = $this->entryOf($cartId);
 
         if ($entry === null) {
             return null;
         }
 
-        unset($entries[$cartId]);
-        $this->store($entries);
+        $totalDiscount = $this->withoutTheLastRuleAmount($entry, $currentDiscount);
+        $entry->delete();
 
-        return $this->withoutTheLastRuleAmount($entry, $currentDiscount);
+        return $totalDiscount;
     }
 
-    /**
-     * Forgets what this request wrote without a session. What the session holds belongs
-     * to the visitor and outlives the request.
-     */
-    public function reset(): void
+    private function withoutTheLastRuleAmount(?QueryBuilderCartDiscount $entry, float $currentDiscount): ?float
     {
-        $this->entriesWithoutSession = [];
-    }
-
-    /**
-     * @param array{written: float, applied: float}|null $entry
-     */
-    private function withoutTheLastRuleAmount(?array $entry, float $currentDiscount): ?float
-    {
-        if ($entry === null || abs($currentDiscount - $entry['written']) >= self::TOLERANCE) {
+        if ($entry === null || abs($currentDiscount - (float) $entry->getWritten()) >= self::TOLERANCE) {
             return null;
         }
 
-        return round(max(0.0, $currentDiscount - $entry['applied']), 2);
+        return round(max(0.0, $currentDiscount - (float) $entry->getApplied()), 2);
     }
 
-    /**
-     * @return array<int, array{written: float, applied: float}>
-     */
-    private function entries(): array
+    private function entryOf(int $cartId): ?QueryBuilderCartDiscount
     {
-        $session = $this->startedSession();
-
-        if ($session === null) {
-            return $this->entriesWithoutSession;
-        }
-
-        $entries = $session->get(self::SESSION_KEY, []);
-
-        if (!\is_array($entries)) {
-            return [];
-        }
-
-        //An entry of another shape (a format change, a tampered session) is no knowledge. A
-        //session store that does not keep the number types hands a whole amount back as an integer.
-        $known = [];
-
-        foreach ($entries as $cartId => $entry) {
-            $written = \is_array($entry) ? ($entry['written'] ?? null) : null;
-            $applied = \is_array($entry) ? ($entry['applied'] ?? null) : null;
-
-            if ((\is_int($written) || \is_float($written)) && (\is_int($applied) || \is_float($applied))) {
-                $known[(int) $cartId] = ['written' => (float) $written, 'applied' => (float) $applied];
-            }
-        }
-
-        return $known;
-    }
-
-    /**
-     * @param array<int, array{written: float, applied: float}> $entries
-     */
-    private function store(array $entries): void
-    {
-        $session = $this->startedSession();
-
-        if ($session === null) {
-            $this->entriesWithoutSession = $entries;
-
-            return;
-        }
-
-        $session->set(self::SESSION_KEY, $entries);
-    }
-
-    private function startedSession(): ?SessionInterface
-    {
-        $request = $this->requestStack?->getCurrentRequest();
-        $session = $request?->hasSession() ? $request->getSession() : null;
-
-        return $session?->isStarted() ? $session : null;
+        return $cartId > 0 ? QueryBuilderCartDiscountQuery::create()->findPk($cartId) : null;
     }
 }
