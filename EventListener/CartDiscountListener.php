@@ -24,6 +24,7 @@ use Thelia\Log\Tlog;
 use Thelia\Model\Cart;
 use Thelia\Model\CartQuery;
 use Thelia\Model\Event\AddressEvent;
+use Thelia\Model\Event\CartEvent as CartModelEvent;
 use Thelia\Model\Map\CartTableMap;
 
 /**
@@ -45,9 +46,21 @@ use Thelia\Model\Map\CartTableMap;
  * discounts the cart any more, the amount it added is taken back; a discount put
  * by something else is left alone.
  *
+ * The core also prices the coupons outside any event: the checkout summary of the
+ * theme calls Coupon::reconcileWithVatExemption() straight, on a new session or
+ * when the VAT exemption of the cart changed. No point above hears that write, so
+ * the listener also hears the cart itself being saved (propel.pre.update.cart) and
+ * puts the rule amount in the value on its way to the database: one UPDATE, in the
+ * transaction of that save, the ledger with it. Only the cart of the session is
+ * followed there, and only outside the points above, which are told from their
+ * first listener (255) to their last (-255): inside one, the pass of the point
+ * prices the cart once every module has written, whatever its priority. A point
+ * a listener interrupts never tells it is over, and the writes made outside any
+ * event are then left alone until reset().
+ *
  * Not readonly: the carts adjusted while restored are remembered until the
- * session holds them, and forgotten between two requests of a long-running
- * process (reset()).
+ * session holds them, the points under way are counted, and both are forgotten
+ * between two requests of a long-running process (reset()).
  *
  * The listener answers the requests of the shop, as the core coupon action does: a
  * session the request may use, started or not (a visitor back with the cookie of
@@ -77,6 +90,12 @@ final class CartDiscountListener implements EventSubscriberInterface, ResetInter
     /** How deep the current CART_FOLLOW_SALE_UNIT dispatches are nested */
     private int $cartHandOutDepth = 0;
 
+    /** How many dispatches of a point where the discount is priced are under way */
+    private int $discountPointDepth = 0;
+
+    /** True while the listener saves the cart with the total it priced */
+    private bool $writingTheDiscount = false;
+
     public function __construct(
         private readonly RequestStack $requestStack,
         private readonly EventDispatcherInterface $eventDispatcher,
@@ -91,9 +110,36 @@ final class CartDiscountListener implements EventSubscriberInterface, ResetInter
     {
         $this->adjustedWhileRestored = [];
         $this->cartHandOutDepth = 0;
+        $this->discountPointDepth = 0;
+        $this->writingTheDiscount = false;
     }
 
     public static function getSubscribedEvents(): array
+    {
+        $events = [
+            TheliaEvents::CART_FOLLOW_SALE_UNIT => [
+                ['enterCartHandOut', 255],
+                ['updateDiscountOfACartAdjustedWhileRestored', 1],
+            ],
+            CartModelEvent::PRE_UPDATE => ['updateDiscountOfACartWrittenOutsideAnyPoint', 0],
+            TheliaEvents::CART_SET_POSTAGE => ['removeCartPostageWhenFreeShipping', 133],
+            TheliaEvents::ORDER_SET_POSTAGE => ['removeOrderPostageWhenFreeShipping', 133],
+            TheliaEvents::MODULE_DELIVERY_GET_OPTIONS => ['removeDeliveryOptionsPostageWhenFreeShipping', -128],
+        ];
+
+        foreach (self::discountPoints() as $eventName => $pass) {
+            $events[$eventName] = [['enterDiscountPoint', 255], $pass, ['leaveDiscountPoint', -255]];
+        }
+
+        return $events;
+    }
+
+    /**
+     * The points where the core prices the coupons, and the pass that follows it on each.
+     *
+     * @return array<string, array{string, int}>
+     */
+    private static function discountPoints(): array
     {
         return [
             TheliaEvents::CART_ADDITEM => ['updateCartDiscount', 1],
@@ -103,10 +149,6 @@ final class CartDiscountListener implements EventSubscriberInterface, ResetInter
             TheliaEvents::CART_LINES_REPRICED => ['updateCartDiscount', 1],
             TheliaEvents::CART_LINES_REMOVED => ['updateCartDiscount', 1],
             TheliaEvents::CART_ITEM_QUANTITY_ADJUSTED => ['updateDiscountOfAnAdjustedCart', 1],
-            TheliaEvents::CART_FOLLOW_SALE_UNIT => [
-                ['enterCartHandOut', 255],
-                ['updateDiscountOfACartAdjustedWhileRestored', 1],
-            ],
             TheliaEvents::CUSTOMER_LOGIN => ['updateCartDiscount', 1],
             TheliaEvents::COUPON_CONSUME => ['updateCartDiscount', 1],
             TheliaEvents::COUPON_CLEAR_ALL => ['updateCartDiscount', 1],
@@ -118,10 +160,57 @@ final class CartDiscountListener implements EventSubscriberInterface, ResetInter
             TheliaEvents::CART_SET_INVOICE_ADDRESS_MANUAL => ['updateCartDiscount', 1],
             TheliaEvents::VAT_NUMBER_VERIFIED => ['updateCartDiscount', 1],
             TheliaEvents::ORDER_PAY => ['updateCartDiscount', 150],
-            TheliaEvents::CART_SET_POSTAGE => ['removeCartPostageWhenFreeShipping', 133],
-            TheliaEvents::ORDER_SET_POSTAGE => ['removeOrderPostageWhenFreeShipping', 133],
-            TheliaEvents::MODULE_DELIVERY_GET_OPTIONS => ['removeDeliveryOptionsPostageWhenFreeShipping', -128],
         ];
+    }
+
+    public function enterDiscountPoint(): void
+    {
+        ++$this->discountPointDepth;
+    }
+
+    public function leaveDiscountPoint(): void
+    {
+        $this->discountPointDepth = max(0, $this->discountPointDepth - 1);
+    }
+
+    /**
+     * A discount written on the cart of the session outside any point: the coupons the core
+     * priced without an event, read as any absolute write. The value is changed before it
+     * reaches the database, the cart is not saved a second time.
+     */
+    public function updateDiscountOfACartWrittenOutsideAnyPoint(CartModelEvent $event): void
+    {
+        $cart = $event->getModel();
+
+        if (
+            $this->writingTheDiscount
+            || $this->discountPointDepth > 0
+            || !$cart instanceof Cart
+            || !$cart->isColumnModified(CartTableMap::COL_DISCOUNT)
+        ) {
+            return;
+        }
+
+        try {
+            $session = $this->getUsableSession();
+            $cartId = (int) $cart->getId();
+
+            if ($session === null || (int) $session->get(Session::SESSION_CART_ID_NAME) !== $cartId) {
+                return;
+            }
+
+            $totalDiscount = $this->totalDiscount(
+                $cartId,
+                (float) $cart->getDiscount(),
+                $this->cartDiscountCalculator->resolve($cart)?->amount,
+            );
+
+            if ($totalDiscount !== null) {
+                $cart->setDiscount((string) $totalDiscount);
+            }
+        } catch (\Throwable $throwable) {
+            Tlog::getInstance()->error('QueryBuilder: cart discount not applied on a cart written outside any event: {message}', ['message' => $throwable->getMessage()]);
+        }
     }
 
     public function updateCartDiscount(Event $event): void
@@ -237,13 +326,10 @@ final class CartDiscountListener implements EventSubscriberInterface, ResetInter
         $this->inOneTransaction(function () use ($cart, $cartId, $ruleDiscountAmount, &$totalDiscount): void {
             $persistedCart = $this->persistedInstanceOf($cart);
             $columnDiscount = (float) $persistedCart->getDiscount();
-            $totalDiscount = $ruleDiscountAmount === null || $ruleDiscountAmount <= 0
-                ? $this->cartDiscountLedger->totalWithoutRule($cartId, $columnDiscount)
-                : $this->cartDiscountLedger->nextTotal($cartId, $columnDiscount, $ruleDiscountAmount);
+            $totalDiscount = $this->totalDiscount($cartId, $columnDiscount, $ruleDiscountAmount);
 
-            //Propel decimal columns are typed string under Thelia 3
             if ($totalDiscount !== null && abs($columnDiscount - $totalDiscount) >= CartDiscountLedger::TOLERANCE) {
-                $persistedCart->setDiscount((string) $totalDiscount)->save();
+                $this->writeTheDiscount($persistedCart, $totalDiscount);
             }
         });
 
@@ -253,6 +339,27 @@ final class CartDiscountListener implements EventSubscriberInterface, ResetInter
 
         $cart->setDiscount((string) $totalDiscount);
         $session->getOrder()?->setDiscount((string) $totalDiscount);
+    }
+
+    /** The total to write in the column, or null when the column holds nothing of a rule. */
+    private function totalDiscount(int $cartId, float $columnDiscount, ?float $ruleDiscountAmount): ?float
+    {
+        return $ruleDiscountAmount === null || $ruleDiscountAmount <= 0
+            ? $this->cartDiscountLedger->totalWithoutRule($cartId, $columnDiscount)
+            : $this->cartDiscountLedger->nextTotal($cartId, $columnDiscount, $ruleDiscountAmount);
+    }
+
+    /** What the pass priced is written as it is: its own write is not priced again on its way out. */
+    private function writeTheDiscount(Cart $cart, float $totalDiscount): void
+    {
+        $this->writingTheDiscount = true;
+
+        try {
+            //Propel decimal columns are typed string under Thelia 3
+            $cart->setDiscount((string) $totalDiscount)->save();
+        } finally {
+            $this->writingTheDiscount = false;
+        }
     }
 
     /**
