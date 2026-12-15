@@ -20,7 +20,7 @@ use Thelia\Test\IntegrationTestCase;
  */
 final class ModuleActivationTest extends IntegrationTestCase
 {
-    private const TABLES = ['query_builder_rule', 'query_builder_action', 'query_builder_suggestion'];
+    private const TABLES = ['query_builder_rule', 'query_builder_action', 'query_builder_suggestion', 'query_builder_cart_discount'];
 
     //The activation commits its own transaction (DDL): no surrounding transaction
     protected bool $useTransaction = false;

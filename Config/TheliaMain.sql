@@ -99,5 +99,26 @@ CREATE TABLE `query_builder_suggestion`
         ON DELETE CASCADE
 ) ENGINE=InnoDB;
 
+-- ---------------------------------------------------------------------
+-- query_builder_cart_discount
+-- ---------------------------------------------------------------------
+
+DROP TABLE IF EXISTS `query_builder_cart_discount`;
+
+CREATE TABLE `query_builder_cart_discount`
+(
+    `cart_id` INTEGER NOT NULL,
+    `written` DECIMAL(16,6) DEFAULT 0.000000 NOT NULL,
+    `applied` DECIMAL(16,6) DEFAULT 0.000000 NOT NULL,
+    `created_at` DATETIME,
+    `updated_at` DATETIME,
+    PRIMARY KEY (`cart_id`),
+    CONSTRAINT `fk_query_builder_cart_discount_cart_id`
+        FOREIGN KEY (`cart_id`)
+        REFERENCES `cart` (`id`)
+        ON UPDATE RESTRICT
+        ON DELETE CASCADE
+) ENGINE=InnoDB;
+
 # This restores the fkey checks, after having unset them earlier
 SET FOREIGN_KEY_CHECKS = 1;
