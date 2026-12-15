@@ -17,7 +17,9 @@ use QueryBuilder\QueryBuilder;
 use QueryBuilder\Service\CartDiscountCalculator;
 use QueryBuilder\Service\CartDiscountResolutionService;
 use QueryBuilder\Tests\Support\CapturingTlogDestination;
+use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\RequestStack;
+use Symfony\Component\HttpFoundation\Session\Storage\MockArraySessionStorage;
 use Thelia\Condition\ConditionCollection;
 use Thelia\Condition\ConditionFactory;
 use Thelia\Condition\Implementation\MatchForEveryone;
@@ -419,6 +421,52 @@ final class CartRuleDiscountTest extends ActionIntegrationTestCase
         self::assertEqualsWithDelta($this->ruleAmount($copy), $this->discountOf($copy), 0.001);
     }
 
+    /**
+     * A visitor back with the cookie of the cart alone has no session started when the cart
+     * is restored: the core flags the cart all the same, and so does the module.
+     */
+    #[Test]
+    public function aCartAdjustedWhileRestoredIsFlaggedBeforeTheSessionIsStarted(): void
+    {
+        $this->cartDiscountRule();
+        $cart = $this->cartWithAProduct();
+        $adjusted = $this->quantityAdjusted($cart);
+        $listener = $this->getService(CartDiscountListener::class);
+        $flagged = new \ReflectionProperty(CartDiscountListener::class, 'adjustedWhileRestored');
+        $requestStack = $this->getService(RequestStack::class);
+
+        $requestStack->push($this->requestWithASessionNotStarted(usable: true));
+
+        try {
+            $listener->updateDiscountOfAnAdjustedCart($adjusted);
+        } finally {
+            $requestStack->pop();
+        }
+
+        self::assertSame([(int) $cart->getId() => true], $flagged->getValue($listener));
+    }
+
+    #[Test]
+    public function aRequestThatMayNotUseItsSessionIsLeftAlone(): void
+    {
+        $this->cartDiscountRule();
+        $cart = $this->cartWithAProduct();
+        $adjusted = $this->quantityAdjusted($cart);
+        $listener = $this->getService(CartDiscountListener::class);
+        $flagged = new \ReflectionProperty(CartDiscountListener::class, 'adjustedWhileRestored');
+        $requestStack = $this->getService(RequestStack::class);
+
+        $requestStack->push($this->requestWithASessionNotStarted(usable: false));
+
+        try {
+            $listener->updateDiscountOfAnAdjustedCart($adjusted);
+        } finally {
+            $requestStack->pop();
+        }
+
+        self::assertSame([], $flagged->getValue($listener));
+    }
+
     #[Test]
     public function aFailureIsLoggedWithItsCauseAndLeavesTheCartAlone(): void
     {
@@ -505,6 +553,29 @@ final class CartRuleDiscountTest extends ActionIntegrationTestCase
         $session->clear();
         $session->set(Session::SESSION_CART_ID_NAME, $cartId);
         $this->newRequest();
+    }
+
+    /**
+     * A request whose session answers isUsable() as the core does once it starts a session
+     * at its first write only: not started yet, usable or not.
+     */
+    private function requestWithASessionNotStarted(bool $usable): Request
+    {
+        $session = new class(new MockArraySessionStorage()) extends Session {
+            public bool $usableForTheTest = false;
+
+            public function isUsable(): bool
+            {
+                return $this->usableForTheTest;
+            }
+        };
+        $session->usableForTheTest = $usable;
+        self::assertFalse($session->isStarted());
+
+        $request = new Request();
+        $request->setSession($session);
+
+        return $request;
     }
 
     /**
