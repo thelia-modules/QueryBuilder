@@ -56,6 +56,34 @@ final class SqlBuilderExecutionTest extends ActionIntegrationTestCase
         self::assertSame([$brandless->getId()], array_map('intval', $productIds));
     }
 
+    /**
+     * A list picked in the multiselect is stored as an array, a list typed before it as a comma-separated string:
+     * both select the same products, on a field reached through a 1-N join.
+     */
+    #[Test]
+    public function aListOfCategoriesSelectsTheSameProductsAsAnArrayAndAsACommaSeparatedString(): void
+    {
+        $listed = $this->product();
+        $other = $this->product();
+        $listedCategoryId = (int) $listed->getDefaultCategoryId();
+        $otherCategoryId = (int) $other->getDefaultCategoryId();
+        self::assertNotSame($listedCategoryId, $otherCategoryId);
+
+        $selectedBy = fn (string $operator, mixed $list): array => array_map('intval', $this->sqlBuilder->getProductIds(self::tree(
+            ['field' => 'product_ref', 'operator' => 'in', 'value' => [$listed->getRef(), $other->getRef()]],
+            ['field' => 'product_category_id', 'operator' => $operator, 'value' => $list],
+        ), new RuntimeContext()));
+
+        //Ids held as strings, the way the multiselect stores them. The one no category has comes first:
+        //a string left unsplit would be read as that id alone
+        $picked = ['0', (string) $listedCategoryId];
+
+        self::assertSame([$listed->getId()], $selectedBy('in', $picked));
+        self::assertSame([$listed->getId()], $selectedBy('in', implode(',', $picked)));
+        self::assertSame([$other->getId()], $selectedBy('notIn', $picked));
+        self::assertSame([$other->getId()], $selectedBy('notIn', implode(',', $picked)));
+    }
+
     #[Test]
     public function aCustomerWithoutOrderMatchesADifferentNumberOfDaysSinceTheLastOrder(): void
     {
