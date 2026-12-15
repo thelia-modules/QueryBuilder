@@ -49,6 +49,11 @@ use Thelia\Model\Map\CartTableMap;
  * session holds them, and forgotten between two requests of a long-running
  * process (reset()).
  *
+ * The listener answers the requests of the shop, as the core coupon action does: a
+ * session the request may use, started or not (a visitor back with the cookie of
+ * the cart alone gets a session from the first write), never an API call or a
+ * command.
+ *
  * The current discount is read from the cart as the core wrote it: on the cart
  * of the session, which is not the instance the event carries when Propel pools
  * no instances (a worker, the test suite).
@@ -122,7 +127,7 @@ final class CartDiscountListener implements EventSubscriberInterface, ResetInter
     public function updateCartDiscount(Event $event): void
     {
         try {
-            $session = $this->getStartedSession();
+            $session = $this->getUsableSession();
 
             if ($session === null) {
                 return;
@@ -154,7 +159,7 @@ final class CartDiscountListener implements EventSubscriberInterface, ResetInter
     public function updateDiscountOfAnAdjustedCart(CartItemQuantityAdjustedEvent $event): void
     {
         try {
-            $session = $this->getStartedSession();
+            $session = $this->getUsableSession();
 
             if ($session === null) {
                 return;
@@ -207,7 +212,7 @@ final class CartDiscountListener implements EventSubscriberInterface, ResetInter
         unset($this->adjustedWhileRestored[$cartId]);
 
         try {
-            $session = $this->getStartedSession();
+            $session = $this->getUsableSession();
 
             if ($session !== null) {
                 $this->applyRuleDiscount($session, $event->getCart());
@@ -348,9 +353,31 @@ final class CartDiscountListener implements EventSubscriberInterface, ResetInter
 
     private function getStartedSession(): ?Session
     {
+        $session = $this->getSession();
+
+        return $session?->isStarted() ? $session : null;
+    }
+
+    /**
+     * The session of a request of the shop. A core that starts it at its first write only
+     * answers isUsable() for it, and asks that where it asked isStarted().
+     */
+    private function getUsableSession(): ?Session
+    {
+        $session = $this->getSession();
+
+        if ($session === null) {
+            return null;
+        }
+
+        return (method_exists($session, 'isUsable') ? $session->isUsable() : $session->isStarted()) ? $session : null;
+    }
+
+    private function getSession(): ?Session
+    {
         $request = $this->requestStack->getCurrentRequest();
         $session = $request?->hasSession() ? $request->getSession() : null;
 
-        return $session instanceof Session && $session->isStarted() ? $session : null;
+        return $session instanceof Session ? $session : null;
     }
 }
