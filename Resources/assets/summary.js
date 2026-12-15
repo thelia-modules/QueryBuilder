@@ -45,8 +45,8 @@ function element(tag, className, text) {
     return node;
 }
 
-// A stored list is a comma-separated string (in/notIn textareas, between pairs); arrays are
-// accepted for trees written by hand
+// A stored list is an array (in/notIn picked in the multiselect of a field with values) or a
+// comma-separated string (in/notIn textareas, between pairs)
 function valueItems(rule) {
     const value = rule.value;
     if (Array.isArray(value)) {
