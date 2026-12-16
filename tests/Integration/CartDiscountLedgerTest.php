@@ -59,6 +59,9 @@ final class CartDiscountLedgerTest extends IntegrationTestCase
 
         //Quantity changed: the rule amount is now 12, the coupon part (5) is kept once
         self::assertSame(17.0, $ledger->nextTotal($cartId, $written, 12.0));
+        //The row of the cart follows: the new total left untouched is known on the next pass
+        self::assertSame(17.0, $ledger->writtenTotalOf($cartId));
+        self::assertSame(17.0, $ledger->nextTotal($cartId, 17.0, 12.0));
     }
 
     #[Test]
@@ -123,8 +126,9 @@ final class CartDiscountLedgerTest extends IntegrationTestCase
     }
 
     /**
-     * Known limit, kept on purpose: coupons rewritten to exactly the total written last
-     * cannot be told from an untouched column, and the rule amount is taken off them once.
+     * Known limit, kept on purpose: coupons rewritten to exactly the total written last by
+     * a write the listener did not hear cannot be told from an untouched column, and the rule
+     * amount is taken off them once.
      */
     #[Test]
     public function couponsRewrittenToTheLastTotalAreReadAsAnUntouchedColumn(): void
@@ -135,6 +139,55 @@ final class CartDiscountLedgerTest extends IntegrationTestCase
 
         //A 15 coupon replaced the 10 one: the truth would be 20
         self::assertSame(15.0, $ledger->nextTotal($cartId, 15.0, 5.0));
+    }
+
+    /**
+     * The listener forgets the row when it hears another write of the column: the same total
+     * read afterwards is a rewritten column, whatever it holds.
+     */
+    #[Test]
+    public function aTotalForgottenIsNoLongerTakenForAnUntouchedColumn(): void
+    {
+        $ledger = new CartDiscountLedger();
+        $cartId = $this->cartId();
+        self::assertNull($ledger->writtenTotalOf($cartId));
+
+        $ledger->nextTotal($cartId, 10.0, 5.0);
+        self::assertSame(15.0, $ledger->writtenTotalOf($cartId));
+
+        $ledger->forget($cartId);
+
+        self::assertNull($ledger->writtenTotalOf($cartId));
+        self::assertNull(QueryBuilderCartDiscountQuery::create()->findPk($cartId));
+        //A 15 coupon replaced the 10 one, and the write was heard: 20
+        self::assertSame(20.0, $ledger->nextTotal($cartId, 15.0, 5.0));
+    }
+
+    #[Test]
+    public function forgettingACartWithoutARowChangesNothing(): void
+    {
+        $ledger = new CartDiscountLedger();
+        $cartId = $this->cartId();
+
+        $ledger->forget($cartId);
+        $ledger->forget(0);
+
+        self::assertNull($ledger->writtenTotalOf($cartId));
+        self::assertNull($ledger->writtenTotalOf(0));
+    }
+
+    #[Test]
+    public function theRowIsDatedLikeTheRowsOfAModel(): void
+    {
+        $ledger = new CartDiscountLedger();
+        $cartId = $this->cartId();
+
+        $ledger->nextTotal($cartId, 5.0, 10.0);
+        $entry = QueryBuilderCartDiscountQuery::create()->findPk($cartId);
+
+        self::assertNotNull($entry);
+        self::assertNotNull($entry->getCreatedAt());
+        self::assertNotNull($entry->getUpdatedAt());
     }
 
     #[Test]

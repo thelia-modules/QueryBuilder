@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace QueryBuilder\Tests\Integration;
 
 use PHPUnit\Framework\Attributes\Test;
+use Propel\Runtime\Propel;
 use QueryBuilder\Action\ActionInterface;
 use QueryBuilder\Action\ApplyCartDiscountAction;
 use QueryBuilder\Enum\Context;
@@ -44,6 +45,7 @@ use Thelia\Model\Coupon;
 use Thelia\Model\CouponQuery;
 use Thelia\Model\Currency;
 use Thelia\Model\Event\CartEvent as CartModelEvent;
+use Thelia\Model\Map\CartTableMap;
 use Thelia\Model\ModuleQuery;
 use Thelia\Model\Order;
 use Thelia\Model\Product;
@@ -517,7 +519,8 @@ final class CartRuleDiscountTest extends ActionIntegrationTestCase
         CapturingTlogDestination::$lines = [];
 
         try {
-            $failingCart->setDiscount('8')->save();
+            // The coupons alone, as the core writes them: the rule is priced for that write.
+            $failingCart->setDiscount('0')->save();
             $lines = CapturingTlogDestination::$lines;
         } finally {
             (new \ReflectionProperty(Tlog::class, 'instance'))->setValue(null, null);
@@ -525,7 +528,7 @@ final class CartRuleDiscountTest extends ActionIntegrationTestCase
 
         self::assertCount(1, $lines);
         self::assertStringContainsString('QueryBuilder: cart discount not applied on a cart written outside any event: the cart cannot be priced', $lines[0]);
-        self::assertEqualsWithDelta(8.0, $this->discountOf($cart), 0.001);
+        self::assertEqualsWithDelta(0.0, $this->discountOf($cart), 0.001);
     }
 
     #[Test]
@@ -602,12 +605,13 @@ final class CartRuleDiscountTest extends ActionIntegrationTestCase
     }
 
     /**
-     * A discount written straight on the cart of the session, outside any event, is read as
-     * the absolute write of the core: the rule amount is added in that write, not in a second one.
+     * The coupons written straight on the cart of the session, outside any event, as the core
+     * writes them: the rule amount is added in that write, not in a second one.
      */
     #[Test]
-    public function aDiscountWrittenOutsideAnyEventGetsTheRuleAmountInTheSameWrite(): void
+    public function theCouponsWrittenOutsideAnyEventGetTheRuleAmountInTheSameWrite(): void
     {
+        $this->automaticPromotion(5.0);
         $this->cartDiscountRule();
         $cart = $this->cartWithAProduct();
         $ruleAmount = $this->ruleAmount($cart);
@@ -618,14 +622,180 @@ final class CartRuleDiscountTest extends ActionIntegrationTestCase
         $this->dispatcher->addListener(CartModelEvent::POST_UPDATE, $countTheUpdates);
 
         try {
-            $this->reloaded($cart)->setDiscount('8')->save();
+            $this->reloaded($cart)->setDiscount('5')->save();
         } finally {
             $this->dispatcher->removeListener(CartModelEvent::POST_UPDATE, $countTheUpdates);
         }
 
         self::assertSame(1, $updates);
-        self::assertEqualsWithDelta(8.0 + $ruleAmount, $this->discountOf($cart), 0.001);
-        $this->assertKeptWithTheCart($cart, 8.0 + $ruleAmount, $ruleAmount);
+        self::assertEqualsWithDelta(5.0 + $ruleAmount, $this->discountOf($cart), 0.001);
+        $this->assertKeptWithTheCart($cart, 5.0 + $ruleAmount, $ruleAmount);
+    }
+
+    /**
+     * Known from a customer credit module: its amount and the coupons written outside any
+     * event as an absolute value, then that amount taken off what the column holds. Only the
+     * coupons of the core are followed outside the events: anything else is left as written,
+     * and the rule amount comes back with the coupons alone, once.
+     */
+    #[Test]
+    public function anAmountAnotherModuleWritesThenTakesBackOutsideAnyEventLeavesTheRuleOnce(): void
+    {
+        $this->cartDiscountRule();
+        $cart = $this->cartWithAProduct();
+        $ruleAmount = $this->ruleAmount($cart);
+        $coupons = $this->getService(CouponManager::class)->getDiscount();
+
+        $this->sessionCart()->setDiscount((string) (20.0 + $coupons))->save();
+
+        self::assertEqualsWithDelta(20.0 + $coupons, $this->discountOf($cart), 0.001, 'written by something else: left as it is');
+        self::assertNull(QueryBuilderCartDiscountQuery::create()->findPk($cart->getId()), 'nothing of the rule is known to be in the column any more');
+
+        $sessionCart = $this->sessionCart();
+        $sessionCart->setDiscount((string) ((float) $sessionCart->getDiscount() - 20.0))->save();
+
+        self::assertEqualsWithDelta($coupons + $ruleAmount, $this->discountOf($cart), 0.001, 'the coupons alone: the rule amount is back');
+        self::assertEqualsWithDelta($coupons + $ruleAmount, $this->discountWhenTheOrderIsCreated(), 0.001, 'the order carries the rule amount once');
+    }
+
+    /**
+     * An amount another module leaves on the cart outside any event gets the rule amount on
+     * the next point, the payment included.
+     */
+    #[Test]
+    public function anAmountAnotherModuleWritesOutsideAnyEventGetsTheRuleAmountAtPayment(): void
+    {
+        $this->cartDiscountRule();
+        $cart = $this->cartWithAProduct();
+        $ruleAmount = $this->ruleAmount($cart);
+
+        $this->sessionCart()->setDiscount('20')->save();
+
+        self::assertEqualsWithDelta(20.0, $this->discountOf($cart), 0.001);
+        self::assertEqualsWithDelta(20.0 + $ruleAmount, $this->discountWhenTheOrderIsCreated(), 0.001);
+    }
+
+    /**
+     * The coupons the core prices again may come to exactly the total the module wrote last
+     * (a new promotion worth the rule amount). The write of the core is heard: the column is
+     * not taken for an untouched one, and the rule amount is added to the new coupons.
+     */
+    #[Test]
+    public function couponsRewrittenToTheTotalWrittenLastStillGetTheRuleAmount(): void
+    {
+        $this->automaticPromotion(5.0);
+        $this->cartDiscountRule();
+        $cart = $this->cartWithAProduct();
+        $ruleAmount = $this->ruleAmount($cart);
+        $this->assertKeptWithTheCart($cart, 5.0 + $ruleAmount, $ruleAmount);
+
+        $this->automaticPromotion($ruleAmount);
+        $this->newRequest();
+        $event = new CartCheckoutEvent($cart);
+        $event->setDeliveryModuleId($this->anyModuleId());
+        $this->dispatch($event, TheliaEvents::CART_SET_DELIVERY_MODULE);
+
+        self::assertEqualsWithDelta(5.0 + 2 * $ruleAmount, $this->discountOf($cart), 0.001);
+    }
+
+    #[Test]
+    public function couponsRewrittenToTheTotalWrittenLastOutsideAnyEventStillGetTheRuleAmount(): void
+    {
+        $this->automaticPromotion(5.0);
+        $this->cartDiscountRule();
+        $cart = $this->cartWithAProduct();
+        $ruleAmount = $this->ruleAmount($cart);
+
+        $this->automaticPromotion($ruleAmount);
+        $this->sessionLost();
+        $this->getService(CouponAction::class)->reconcileWithVatExemption();
+
+        self::assertEqualsWithDelta(5.0 + 2 * $ruleAmount, $this->discountOf($cart), 0.001);
+    }
+
+    /**
+     * Known limit, kept on purpose: an amount another module writes that comes to exactly
+     * the total the module wrote last (a credit worth the rule amount on a cart without
+     * coupon) changes nothing in the column, and is read as the rule amount still there.
+     */
+    #[Test]
+    public function anAmountAnotherModuleWritesToTheTotalWrittenLastIsReadAsAnUntouchedColumn(): void
+    {
+        $this->cartDiscountRule();
+        $cart = $this->cartWithAProduct();
+        $ruleAmount = $this->ruleAmount($cart);
+
+        $this->sessionCart()->setDiscount((string) $ruleAmount)->save();
+
+        // The truth would be twice the amount: the credit and the rule.
+        self::assertEqualsWithDelta($ruleAmount, $this->discountWhenTheOrderIsCreated(), 0.001);
+    }
+
+    /**
+     * Pricing the coupons hands the cart of the session out, where a listener may write its
+     * discount: what is written while the module follows a write is not followed in turn.
+     */
+    #[Test]
+    public function aDiscountWrittenWhileAWriteIsFollowedIsNotFollowedInTurn(): void
+    {
+        $this->automaticPromotion(5.0);
+        $this->cartDiscountRule();
+        $cart = $this->cartWithAProduct();
+        $ruleAmount = $this->ruleAmount($cart);
+        $writes = 0;
+        // Stops by itself: a loop is read from the count, not from a process that never ends.
+        $writeTheCoupons = function (CartEvent $event) use (&$writes): void {
+            if ($writes >= 30) {
+                return;
+            }
+
+            ++$writes;
+            $this->reloaded($event->getCart())->setDiscount('5')->save();
+        };
+        $this->dispatcher->addListener(TheliaEvents::CART_FOLLOW_SALE_UNIT, $writeTheCoupons);
+
+        try {
+            $this->reloaded($cart)->setDiscount('5')->save();
+        } finally {
+            $this->dispatcher->removeListener(TheliaEvents::CART_FOLLOW_SALE_UNIT, $writeTheCoupons);
+        }
+
+        self::assertGreaterThan(0, $writes, 'the cart was handed out while the write was followed');
+        self::assertLessThan(30, $writes);
+        self::assertEqualsWithDelta(5.0 + $ruleAmount, $this->discountOf($cart), 0.001);
+    }
+
+    /**
+     * A shop without a cart rule pays one read on each point: whether the module left an
+     * amount to take back. The cart is not read and no transaction is opened.
+     */
+    #[Test]
+    public function withoutARuleNorAnAmountToTakeBackThePassCostsOneRead(): void
+    {
+        $cart = $this->cartWithAProduct();
+        $calculator = $this->getService(CartDiscountCalculator::class);
+        $listener = $this->getService(CartDiscountListener::class);
+        $cartToResolve = $this->reloaded($cart);
+        $cartOfTheEvent = $this->reloaded($cart);
+        $connection = Propel::getWriteConnection(CartTableMap::DATABASE_NAME);
+        $wasInDebugMode = $connection->isInDebugMode();
+        $connection->useDebug(true);
+
+        try {
+            $this->newRequest();
+            $before = $connection->getQueryCount();
+            self::assertNull($calculator->resolve($cartToResolve));
+            $resolving = $connection->getQueryCount() - $before;
+
+            $this->newRequest();
+            $before = $connection->getQueryCount();
+            $listener->updateCartDiscount(new CartEvent($cartOfTheEvent));
+            $pass = $connection->getQueryCount() - $before;
+        } finally {
+            $connection->useDebug($wasInDebugMode);
+        }
+
+        self::assertSame($resolving + 1, $pass);
     }
 
     #[Test]
@@ -633,13 +803,14 @@ final class CartRuleDiscountTest extends ActionIntegrationTestCase
     {
         $this->cartDiscountRule();
         $cart = $this->cartWithAProduct();
-        $ruleAmount = $this->ruleAmount($cart);
+        self::assertGreaterThan(0.0, $this->discountOf($cart));
 
         $this->session()->set(Session::SESSION_CART_ID_NAME, 0);
-        $this->reloaded($cart)->setDiscount('8')->save();
+        // The coupons alone: on the cart of the session the rule amount would be added.
+        $this->reloaded($cart)->setDiscount('0')->save();
 
-        self::assertEqualsWithDelta(8.0, $this->discountOf($cart), 0.001);
-        $this->assertKeptWithTheCart($cart, $ruleAmount, $ruleAmount);
+        self::assertEqualsWithDelta(0.0, $this->discountOf($cart), 0.001);
+        self::assertNull(QueryBuilderCartDiscountQuery::create()->findPk($cart->getId()), 'the column was rewritten: nothing of the rule is in it');
     }
 
     #[Test]
@@ -654,24 +825,30 @@ final class CartRuleDiscountTest extends ActionIntegrationTestCase
         $requestStack->push($request);
 
         try {
-            $this->reloaded($cart)->setDiscount('8')->save();
+            $this->reloaded($cart)->setDiscount('0')->save();
         } finally {
             $requestStack->pop();
         }
 
-        self::assertEqualsWithDelta(8.0, $this->discountOf($cart), 0.001);
+        self::assertEqualsWithDelta(0.0, $this->discountOf($cart), 0.001);
     }
 
     /**
      * A module that subscribes without a priority runs after this one (0 against 1): what it
-     * adds on top of the total is not taken for a column the core rewrote.
+     * adds on top of the total stays on the cart.
+     *
+     * Known limit, kept on purpose: that write cannot be told from an absolute one, so the
+     * rule amount is no longer known to be in the column and is added once more on the next
+     * point where the core leaves the column as it is. Without a coupon to price again, that
+     * point is the payment, and the gap ends on the order.
      */
     #[Test]
     public function anAmountAnotherModuleAddsAfterTheRuleIsKept(): void
     {
         $this->cartDiscountRule();
         $cart = $this->cartWithAProduct();
-        $expected = 3.0 + $this->ruleAmount($cart);
+        $ruleAmount = $this->ruleAmount($cart);
+        $expected = 3.0 + $ruleAmount;
 
         $addThree = function (CartCheckoutEvent $event): void {
             $cart = $this->reloaded($event->getCart());
@@ -688,11 +865,15 @@ final class CartRuleDiscountTest extends ActionIntegrationTestCase
         }
 
         self::assertEqualsWithDelta($expected, $this->discountOf($cart), 0.001);
+
+        $this->newRequest();
+
+        self::assertEqualsWithDelta($expected + $ruleAmount, $this->discountWhenTheOrderIsCreated(), 0.001);
     }
 
     /**
      * Only a write of the discount is followed: a cart saved for something else keeps what
-     * its column holds, an amount another module added on top of the total included.
+     * its column holds, were it the coupons alone, and what is kept with it.
      */
     #[Test]
     public function aCartSavedForSomethingElseKeepsItsDiscount(): void
@@ -700,11 +881,13 @@ final class CartRuleDiscountTest extends ActionIntegrationTestCase
         $this->cartDiscountRule();
         $cart = $this->cartWithAProduct();
         $ruleAmount = $this->ruleAmount($cart);
-        CartQuery::create()->filterById($cart->getId())->update(['Discount' => (string) ($ruleAmount + 3.0)]);
+        // Without a model event: the value the module follows when the cart writes it.
+        CartQuery::create()->filterById($cart->getId())->update(['Discount' => '0']);
 
         $this->reloaded($cart)->setToken('another-token')->save();
 
-        self::assertEqualsWithDelta($ruleAmount + 3.0, $this->discountOf($cart), 0.001);
+        self::assertEqualsWithDelta(0.0, $this->discountOf($cart), 0.001);
+        $this->assertKeptWithTheCart($cart, $ruleAmount, $ruleAmount);
     }
 
     /**
@@ -735,39 +918,47 @@ final class CartRuleDiscountTest extends ActionIntegrationTestCase
         }
 
         self::assertSame(1, $depth->getValue($listener));
-        $this->reloaded($cart)->setDiscount('8')->save();
-        self::assertEqualsWithDelta(8.0, $this->discountOf($cart), 0.001);
+        // The coupons alone, as the core writes them outside any event.
+        $this->reloaded($cart)->setDiscount('0')->save();
+        self::assertEqualsWithDelta(0.0, $this->discountOf($cart), 0.001);
 
         $listener->reset();
 
         self::assertSame(0, $depth->getValue($listener));
-        $this->reloaded($cart)->setDiscount('8')->save();
-        self::assertEqualsWithDelta(8.0 + $ruleAmount, $this->discountOf($cart), 0.001);
+        $this->reloaded($cart)->setDiscount('0')->save();
+        self::assertEqualsWithDelta($ruleAmount, $this->discountOf($cart), 0.001);
     }
 
     /**
-     * The pass of the module writes what it priced, once: its own write is not priced a
-     * second time on the way to the database, even from a cart whose lines changed since.
+     * The pass of the module writes what it priced, once: its own write is not followed on
+     * its way to the database, and the coupons are not priced a second time for it (pricing
+     * them hands the cart of the session out).
      */
     #[Test]
-    public function aWriteOfTheModuleIsNotPricedASecondTime(): void
+    public function aWriteOfTheModuleIsNotFollowed(): void
     {
+        $this->automaticPromotion(5.0);
         $this->cartDiscountRule();
         $cart = $this->cartWithAProduct();
         $ruleAmount = $this->ruleAmount($cart);
-
+        // Without a model event: the column as the core leaves it, the coupons alone.
+        CartQuery::create()->filterById($cart->getId())->update(['Discount' => '5']);
         $cartOfTheEvent = $this->reloaded($cart);
-        self::assertCount(1, $cartOfTheEvent->getCartItems());
-        $line = CartItemQuery::create()->findOneByCartId($cart->getId());
-        self::assertNotNull($line);
-        $line->setQuantity(2)->save();
-        // Without a model event: the column as the core would leave it, the coupons alone.
-        CartQuery::create()->filterById($cart->getId())->update(['Discount' => '0']);
+        $handOuts = 0;
+        $countTheHandOuts = static function () use (&$handOuts): void {
+            ++$handOuts;
+        };
+        $this->dispatcher->addListener(TheliaEvents::CART_FOLLOW_SALE_UNIT, $countTheHandOuts);
 
-        $this->getService(CartDiscountListener::class)->updateCartDiscount(new CartEvent($cartOfTheEvent));
+        try {
+            $this->getService(CartDiscountListener::class)->updateCartDiscount(new CartEvent($cartOfTheEvent));
+        } finally {
+            $this->dispatcher->removeListener(TheliaEvents::CART_FOLLOW_SALE_UNIT, $countTheHandOuts);
+        }
 
-        self::assertEqualsWithDelta($ruleAmount, $this->discountOf($cart), 0.001);
-        $this->assertKeptWithTheCart($cart, $ruleAmount, $ruleAmount);
+        self::assertSame(0, $handOuts);
+        self::assertEqualsWithDelta(5.0 + $ruleAmount, $this->discountOf($cart), 0.001);
+        $this->assertKeptWithTheCart($cart, 5.0 + $ruleAmount, $ruleAmount);
     }
 
     /**

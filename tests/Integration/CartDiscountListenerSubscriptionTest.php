@@ -56,7 +56,7 @@ final class CartDiscountListenerSubscriptionTest extends IntegrationTestCase
             [['enterCartHandOut', 255], ['updateDiscountOfACartAdjustedWhileRestored', 1]],
             $events[TheliaEvents::CART_FOLLOW_SALE_UNIT],
         );
-        self::assertSame(['updateDiscountOfACartWrittenOutsideAnyPoint', 0], $events[CartModelEvent::PRE_UPDATE]);
+        self::assertSame(['followADiscountWrittenBySomethingElse', 0], $events[CartModelEvent::PRE_UPDATE]);
     }
 
     /**

@@ -23,13 +23,14 @@ class QueryBuilder extends BaseModule
     /** @var string */
     public const DOMAIN_NAME = 'querybuilder';
 
-    public const MINIMUM_CORE_VERSION = '3.2.0';
+    /** The <thelia> bound of Config/module.xml: Thelia 3.2 and 3.3 stay on the 2.2 line of the module. */
+    public const MINIMUM_CORE_VERSION = '3.4.0';
 
     /**
      * The <thelia> bound of module.xml is not enforced by every 2.x core: a checkout
      * of this line dropped into a Thelia 2 shop must refuse to activate, with a message.
-     * Thelia 3.2 is the first core to offer the catalog price contract the product
-     * discounts plug into (CatalogPriceResolverInterface).
+     * Since 2.3.0 the module is built on Thelia 3.4: the constructor of the
+     * PricingActivityChecker it decorates, the points where the core prices the coupons.
      */
     public function preActivation(?ConnectionInterface $con = null): bool
     {

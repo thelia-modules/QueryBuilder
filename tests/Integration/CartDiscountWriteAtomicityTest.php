@@ -113,6 +113,43 @@ final class CartDiscountWriteAtomicityTest extends IntegrationTestCase
         self::assertSame('written-by-the-caller', $this->cart?->getToken());
     }
 
+    /**
+     * The ledger is written in single statements: one that fails (the cart is gone) only
+     * fails. Through a model it would roll back a nested transaction, which refuses the
+     * commit of the caller: the save of the cart, or the transaction of the core around it.
+     */
+    #[Test]
+    public function aLedgerWriteThatFailsLetsTheTransactionOfTheCallerCommit(): void
+    {
+        $cartThatIsGone = new Cart();
+        $cartThatIsGone->save();
+        $cartIdThatIsGone = (int) $cartThatIsGone->getId();
+        $cartThatIsGone->delete();
+        $connection = Propel::getWriteConnection(CartTableMap::DATABASE_NAME);
+        $failed = false;
+        $connection->beginTransaction();
+
+        try {
+            try {
+                (new CartDiscountLedger())->nextTotal($cartIdThatIsGone, 5.0, 10.0);
+            } catch (\Throwable) {
+                //Logged by the listener, the caller goes on
+                $failed = true;
+            }
+
+            $this->cart?->setToken('written-after-the-ledger')->save();
+            $connection->commit();
+        } catch (\Throwable $throwable) {
+            $connection->forceRollBack();
+
+            throw $throwable;
+        }
+
+        self::assertTrue($failed, 'no row is kept for a cart that is gone');
+        $this->cart?->reload();
+        self::assertSame('written-after-the-ledger', $this->cart?->getToken());
+    }
+
     private function writeInOneTransaction(callable $write): void
     {
         (new \ReflectionMethod(CartDiscountListener::class, 'inOneTransaction'))

@@ -20,6 +20,7 @@ use Thelia\Core\Event\Cart\CartItemQuantityAdjustedEvent;
 use Thelia\Core\Event\Order\OrderEvent;
 use Thelia\Core\Event\TheliaEvents;
 use Thelia\Core\HttpFoundation\Session\Session;
+use Thelia\Domain\Promotion\Coupon\Service\CouponManager;
 use Thelia\Log\Tlog;
 use Thelia\Model\Cart;
 use Thelia\Model\CartQuery;
@@ -46,17 +47,25 @@ use Thelia\Model\Map\CartTableMap;
  * discounts the cart any more, the amount it added is taken back; a discount put
  * by something else is left alone.
  *
- * The core also prices the coupons outside any event: the checkout summary of the
- * theme calls Coupon::reconcileWithVatExemption() straight, on a new session or
- * when the VAT exemption of the cart changed. No point above hears that write, so
- * the listener also hears the cart itself being saved (propel.pre.update.cart) and
- * puts the rule amount in the value on its way to the database: one UPDATE, in the
- * transaction of that save, the ledger with it. Only the cart of the session is
- * followed there, and only outside the points above, which are told from their
- * first listener (255) to their last (-255): inside one, the pass of the point
- * prices the cart once every module has written, whatever its priority. A point
- * a listener interrupts never tells it is over, and the writes made outside any
- * event are then left alone until reset().
+ * The listener also hears the cart itself being saved (propel.pre.update.cart), for
+ * two things. What the ledger keeps stands for a column nobody else wrote since: any
+ * other write of the discount forgets it, so coupons the core prices again to
+ * exactly the total written last are not taken for an untouched column. And the core
+ * prices the coupons outside any event: the checkout summary of the theme calls
+ * Coupon::reconcileWithVatExemption() straight, on a new session or when the VAT
+ * exemption of the cart changed. No point above hears that write, so the rule amount
+ * is put in the value on its way to the database: one UPDATE, in the transaction of
+ * that save, the ledger with it.
+ *
+ * Only a value that is the coupons, as the core prices them, gets the rule amount
+ * there: a module that writes its own amount outside any event may write it on top
+ * of the coupons or on top of what the column holds, and the two cannot be told
+ * apart. Such a write is left as it is, and the rule amount comes back on the next
+ * point, the payment included. Only the cart of the session is followed, and only
+ * outside the points above, which are told from their first listener (255) to their
+ * last (-255): inside one, the pass of the point prices the cart once every module
+ * has written, whatever its priority. A point a listener interrupts never tells it
+ * is over, and the writes made outside any event are then left alone until reset().
  *
  * Not readonly: the carts adjusted while restored are remembered until the
  * session holds them, the points under way are counted, and both are forgotten
@@ -93,8 +102,11 @@ final class CartDiscountListener implements EventSubscriberInterface, ResetInter
     /** How many dispatches of a point where the discount is priced are under way */
     private int $discountPointDepth = 0;
 
-    /** True while the listener saves the cart with the total it priced */
-    private bool $writingTheDiscount = false;
+    /**
+     * True while the listener saves the cart with the total it priced, or follows the write
+     * of something else: neither its own write nor what it triggers is followed in turn
+     */
+    private bool $atWorkOnAWrite = false;
 
     public function __construct(
         private readonly RequestStack $requestStack,
@@ -102,6 +114,7 @@ final class CartDiscountListener implements EventSubscriberInterface, ResetInter
         private readonly CartDiscountCalculator $cartDiscountCalculator,
         private readonly CartDiscountLedger $cartDiscountLedger,
         private readonly DeliveryModuleOptionPostageClearer $deliveryModuleOptionPostageClearer,
+        private readonly CouponManager $couponManager,
     ) {
     }
 
@@ -111,7 +124,7 @@ final class CartDiscountListener implements EventSubscriberInterface, ResetInter
         $this->adjustedWhileRestored = [];
         $this->cartHandOutDepth = 0;
         $this->discountPointDepth = 0;
-        $this->writingTheDiscount = false;
+        $this->atWorkOnAWrite = false;
     }
 
     public static function getSubscribedEvents(): array
@@ -121,7 +134,7 @@ final class CartDiscountListener implements EventSubscriberInterface, ResetInter
                 ['enterCartHandOut', 255],
                 ['updateDiscountOfACartAdjustedWhileRestored', 1],
             ],
-            CartModelEvent::PRE_UPDATE => ['updateDiscountOfACartWrittenOutsideAnyPoint', 0],
+            CartModelEvent::PRE_UPDATE => ['followADiscountWrittenBySomethingElse', 0],
             TheliaEvents::CART_SET_POSTAGE => ['removeCartPostageWhenFreeShipping', 133],
             TheliaEvents::ORDER_SET_POSTAGE => ['removeOrderPostageWhenFreeShipping', 133],
             TheliaEvents::MODULE_DELIVERY_GET_OPTIONS => ['removeDeliveryOptionsPostageWhenFreeShipping', -128],
@@ -174,43 +187,60 @@ final class CartDiscountListener implements EventSubscriberInterface, ResetInter
     }
 
     /**
-     * A discount written on the cart of the session outside any point: the coupons the core
-     * priced without an event, read as any absolute write. The value is changed before it
-     * reaches the database, the cart is not saved a second time.
+     * The discount of a cart on its way to the database, written by something else. What
+     * the module wrote in the column is no longer known to be there. Outside any point, the
+     * coupons the core priced get the rule amount before they reach the database: the cart
+     * is not saved a second time.
      */
-    public function updateDiscountOfACartWrittenOutsideAnyPoint(CartModelEvent $event): void
+    public function followADiscountWrittenBySomethingElse(CartModelEvent $event): void
     {
         $cart = $event->getModel();
 
-        if (
-            $this->writingTheDiscount
-            || $this->discountPointDepth > 0
-            || !$cart instanceof Cart
-            || !$cart->isColumnModified(CartTableMap::COL_DISCOUNT)
-        ) {
+        if ($this->atWorkOnAWrite || !$cart instanceof Cart || !$cart->isColumnModified(CartTableMap::COL_DISCOUNT)) {
             return;
         }
 
-        try {
-            $session = $this->getUsableSession();
-            $cartId = (int) $cart->getId();
+        $this->atWorkOnAWrite = true;
 
-            if ($session === null || (int) $session->get(Session::SESSION_CART_ID_NAME) !== $cartId) {
+        try {
+            $cartId = (int) $cart->getId();
+            $writtenDiscount = (float) $cart->getDiscount();
+            $totalOfTheModule = $this->cartDiscountLedger->writtenTotalOf($cartId);
+            $isTheTotalOfTheModule = $totalOfTheModule !== null
+                && abs($writtenDiscount - $totalOfTheModule) < CartDiscountLedger::TOLERANCE;
+            $isOutsideAnyPoint = $this->discountPointDepth === 0;
+
+            //The coupons are priced only where the answer decides something: outside the
+            //points, and on the total of the module, which a value saved again also writes
+            $isTheCouponsOfTheCore = ($isOutsideAnyPoint || $isTheTotalOfTheModule)
+                && $this->isTheCartOfTheSession($cartId)
+                && abs($writtenDiscount - $this->couponManager->getDiscount()) < CartDiscountLedger::TOLERANCE;
+
+            if ($totalOfTheModule !== null && (!$isTheTotalOfTheModule || $isTheCouponsOfTheCore)) {
+                $this->cartDiscountLedger->forget($cartId);
+            }
+
+            if (!$isOutsideAnyPoint || !$isTheCouponsOfTheCore) {
                 return;
             }
 
-            $totalDiscount = $this->totalDiscount(
-                $cartId,
-                (float) $cart->getDiscount(),
-                $this->cartDiscountCalculator->resolve($cart)?->amount,
-            );
+            $ruleDiscountAmount = $this->cartDiscountCalculator->resolve($cart)?->amount;
 
-            if ($totalDiscount !== null) {
-                $cart->setDiscount((string) $totalDiscount);
+            if (self::discounts($ruleDiscountAmount)) {
+                $cart->setDiscount((string) $this->cartDiscountLedger->nextTotal($cartId, $writtenDiscount, $ruleDiscountAmount));
             }
         } catch (\Throwable $throwable) {
             Tlog::getInstance()->error('QueryBuilder: cart discount not applied on a cart written outside any event: {message}', ['message' => $throwable->getMessage()]);
+        } finally {
+            $this->atWorkOnAWrite = false;
         }
+    }
+
+    private function isTheCartOfTheSession(int $cartId): bool
+    {
+        $session = $this->getUsableSession();
+
+        return $session !== null && (int) $session->get(Session::SESSION_CART_ID_NAME) === $cartId;
     }
 
     public function updateCartDiscount(Event $event): void
@@ -321,6 +351,12 @@ final class CartDiscountListener implements EventSubscriberInterface, ResetInter
     {
         $cartId = (int) $cart->getId();
         $ruleDiscountAmount = $this->cartDiscountCalculator->resolve($cart)?->amount;
+
+        //Neither an amount to add nor one to take back: the cart is not read, no transaction is opened
+        if (!self::discounts($ruleDiscountAmount) && $this->cartDiscountLedger->writtenTotalOf($cartId) === null) {
+            return;
+        }
+
         $totalDiscount = null;
 
         $this->inOneTransaction(function () use ($cart, $cartId, $ruleDiscountAmount, &$totalDiscount): void {
@@ -344,21 +380,28 @@ final class CartDiscountListener implements EventSubscriberInterface, ResetInter
     /** The total to write in the column, or null when the column holds nothing of a rule. */
     private function totalDiscount(int $cartId, float $columnDiscount, ?float $ruleDiscountAmount): ?float
     {
-        return $ruleDiscountAmount === null || $ruleDiscountAmount <= 0
-            ? $this->cartDiscountLedger->totalWithoutRule($cartId, $columnDiscount)
-            : $this->cartDiscountLedger->nextTotal($cartId, $columnDiscount, $ruleDiscountAmount);
+        return self::discounts($ruleDiscountAmount)
+            ? $this->cartDiscountLedger->nextTotal($cartId, $columnDiscount, $ruleDiscountAmount)
+            : $this->cartDiscountLedger->totalWithoutRule($cartId, $columnDiscount);
     }
 
-    /** What the pass priced is written as it is: its own write is not priced again on its way out. */
+    /** @phpstan-assert-if-true float $ruleDiscountAmount */
+    private static function discounts(?float $ruleDiscountAmount): bool
+    {
+        return $ruleDiscountAmount !== null && $ruleDiscountAmount > 0;
+    }
+
+    /** What the pass priced is written as it is: its own write is not followed on its way out. */
     private function writeTheDiscount(Cart $cart, float $totalDiscount): void
     {
-        $this->writingTheDiscount = true;
+        $wasAtWorkOnAWrite = $this->atWorkOnAWrite;
+        $this->atWorkOnAWrite = true;
 
         try {
             //Propel decimal columns are typed string under Thelia 3
             $cart->setDiscount((string) $totalDiscount)->save();
         } finally {
-            $this->writingTheDiscount = false;
+            $this->atWorkOnAWrite = $wasAtWorkOnAWrite;
         }
     }
 
