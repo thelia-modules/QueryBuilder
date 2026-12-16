@@ -4,8 +4,9 @@ declare(strict_types=1);
 
 namespace QueryBuilder\Service;
 
-use QueryBuilder\Model\QueryBuilderCartDiscount;
-use QueryBuilder\Model\QueryBuilderCartDiscountQuery;
+use Propel\Runtime\Connection\StatementInterface;
+use Propel\Runtime\Propel;
+use QueryBuilder\Model\Map\QueryBuilderCartDiscountTableMap;
 
 /**
  * Anti-accumulation bookkeeping of the cart rule discount, per cart.
@@ -24,11 +25,18 @@ use QueryBuilder\Model\QueryBuilderCartDiscountQuery;
  * cart came back from its cookie is known like any other. A cart without a row holds
  * nothing of the rule. A cart not saved yet has no row.
  *
- * The column is taken as untouched when it holds the total written last, to the cent:
- * coupons rewritten by the core to exactly that total (a 15 coupon replacing a 10 coupon
- * plus a 5 rule amount) are read as untouched, and the rule amount is taken off them.
- * The other way round, an amount something else added on top of that total is read as a
- * rewritten column, and the rule amount is added once more.
+ * The row stands for a column nobody else wrote since: the listener forgets it as soon as
+ * it hears another write of the column (forget()). For a write it does not hear, the
+ * column is taken as untouched when it holds the total written last, to the cent: coupons
+ * rewritten to exactly that total are then read as untouched, and the rule amount is taken
+ * off them. The other way round, an amount something else added on top of that total is
+ * read as a rewritten column, and the rule amount is added once more.
+ *
+ * Every read and write is one statement, never a model: the ledger is written inside the
+ * save of the cart and inside the transactions of the core, where a model that fails rolls
+ * back a nested transaction and so refuses the commit of its caller. One statement that
+ * fails only fails. The row is inserted or updated in the same statement, so two requests
+ * of one cart cannot collide on its creation.
  */
 final readonly class CartDiscountLedger
 {
@@ -38,15 +46,11 @@ final readonly class CartDiscountLedger
     /** The total to write in cart.discount, given the current column value and the rule amount. */
     public function nextTotal(int $cartId, float $currentDiscount, float $ruleAmount): float
     {
-        $entry = $this->entryOf($cartId);
-        $baseDiscount = $this->withoutTheLastRuleAmount($entry, $currentDiscount) ?? $currentDiscount;
+        $baseDiscount = $this->withoutTheLastRuleAmount($this->entryOf($cartId), $currentDiscount) ?? $currentDiscount;
         $totalDiscount = round($baseDiscount + $ruleAmount, 2);
 
         if ($cartId > 0) {
-            ($entry ?? (new QueryBuilderCartDiscount())->setCartId($cartId))
-                ->setWritten((string) $totalDiscount)
-                ->setApplied((string) $ruleAmount)
-                ->save();
+            $this->keep($cartId, $totalDiscount, $ruleAmount);
         }
 
         return $totalDiscount;
@@ -64,23 +68,112 @@ final readonly class CartDiscountLedger
             return null;
         }
 
-        $totalDiscount = $this->withoutTheLastRuleAmount($entry, $currentDiscount);
-        $entry->delete();
+        $this->forget($cartId);
 
-        return $totalDiscount;
+        return $this->withoutTheLastRuleAmount($entry, $currentDiscount);
     }
 
-    private function withoutTheLastRuleAmount(?QueryBuilderCartDiscount $entry, float $currentDiscount): ?float
+    /** The total the module wrote last in cart.discount, or null when nothing of the rule is known to be there. */
+    public function writtenTotalOf(int $cartId): ?float
     {
-        if ($entry === null || abs($currentDiscount - (float) $entry->getWritten()) >= self::TOLERANCE) {
+        return $this->entryOf($cartId)['written'] ?? null;
+    }
+
+    /** Something else wrote the column: what the module wrote there is not known to be in it any more. */
+    public function forget(int $cartId): void
+    {
+        if ($cartId <= 0) {
+            return;
+        }
+
+        $this->execute(
+            sprintf('DELETE FROM `%s` WHERE `cart_id` = :cart_id', QueryBuilderCartDiscountTableMap::TABLE_NAME),
+            [':cart_id' => $cartId],
+        );
+    }
+
+    private function keep(int $cartId, float $written, float $applied): void
+    {
+        $now = date('Y-m-d H:i:s');
+        $written = self::decimal($written);
+        $applied = self::decimal($applied);
+
+        $this->execute(
+            sprintf(
+                'INSERT INTO `%s` (`cart_id`, `written`, `applied`, `created_at`, `updated_at`)'
+                . ' VALUES (:cart_id, :written, :applied, :created_at, :updated_at)'
+                . ' ON DUPLICATE KEY UPDATE `written` = :written_again, `applied` = :applied_again, `updated_at` = :updated_again',
+                QueryBuilderCartDiscountTableMap::TABLE_NAME,
+            ),
+            [
+                ':cart_id' => $cartId,
+                ':written' => $written,
+                ':applied' => $applied,
+                ':created_at' => $now,
+                ':updated_at' => $now,
+                ':written_again' => $written,
+                ':applied_again' => $applied,
+                ':updated_again' => $now,
+            ],
+        );
+    }
+
+    /**
+     * @param array{written: float, applied: float}|null $entry
+     */
+    private function withoutTheLastRuleAmount(?array $entry, float $currentDiscount): ?float
+    {
+        if ($entry === null || abs($currentDiscount - $entry['written']) >= self::TOLERANCE) {
             return null;
         }
 
-        return round(max(0.0, $currentDiscount - (float) $entry->getApplied()), 2);
+        return round(max(0.0, $currentDiscount - $entry['applied']), 2);
     }
 
-    private function entryOf(int $cartId): ?QueryBuilderCartDiscount
+    /**
+     * @return array{written: float, applied: float}|null
+     */
+    private function entryOf(int $cartId): ?array
     {
-        return $cartId > 0 ? QueryBuilderCartDiscountQuery::create()->findPk($cartId) : null;
+        if ($cartId <= 0) {
+            return null;
+        }
+
+        $statement = $this->execute(
+            sprintf('SELECT `written`, `applied` FROM `%s` WHERE `cart_id` = :cart_id', QueryBuilderCartDiscountTableMap::TABLE_NAME),
+            [':cart_id' => $cartId],
+        );
+        $row = $statement->fetch(\PDO::FETCH_ASSOC);
+
+        return \is_array($row) ? ['written' => (float) $row['written'], 'applied' => (float) $row['applied']] : null;
+    }
+
+    /**
+     * On the connection the cart is written with: the row is read and written in the
+     * transaction that writes the column.
+     *
+     * @param array<string, int|string> $parameters
+     */
+    private function execute(string $sql, array $parameters): StatementInterface
+    {
+        $statement = Propel::getWriteConnection(QueryBuilderCartDiscountTableMap::DATABASE_NAME)->prepare($sql);
+
+        if (!$statement instanceof StatementInterface) {
+            throw new \RuntimeException('The cart discount ledger statement could not be prepared.');
+        }
+
+        foreach ($parameters as $name => $value) {
+            $statement->bindValue($name, $value, \is_int($value) ? \PDO::PARAM_INT : \PDO::PARAM_STR);
+        }
+
+        $statement->execute();
+
+        return $statement;
+    }
+
+    /** As the columns store it: a float printed by PHP may come in exponent notation. */
+    private static function decimal(float $amount): string
+    {
+        return number_format($amount, 6, '.', '');
     }
 }
