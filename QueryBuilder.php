@@ -65,7 +65,13 @@ class QueryBuilder extends BaseModule
         $con->exec('DROP TABLE IF EXISTS `query_builder_rule`');
     }
 
-    public function update($currentVersion, $newVersion, ?ConnectionInterface $con = null): void
+    /**
+     * The scripts of Config/update change the schema, and MySQL commits the open transaction
+     * before a schema change: they run here, once the core has committed the transaction it
+     * opens around update(). The core does not call this again when a script fails, and the
+     * module is then recorded in its new version: the script is to be replayed by hand.
+     */
+    public function postUpdate(string $currentVersion, string $newVersion): void
     {
         $updateDir = __DIR__ . DS . 'Config' . DS . 'update';
 
@@ -79,7 +85,7 @@ class QueryBuilder extends BaseModule
             ->sortByName()
             ->in($updateDir);
 
-        $database = new Database($con);
+        $database = new Database(Propel::getConnection());
 
         /** @var \SplFileInfo $file */
         foreach ($finder as $file) {
