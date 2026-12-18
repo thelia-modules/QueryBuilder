@@ -71,6 +71,7 @@ use Thelia\Model\Product;
 use Thelia\Model\ProductSaleElements;
 use Thelia\Model\ProductSaleElementsQuery;
 use Thelia\Model\Quote;
+use Thelia\Model\QuoteRevision;
 use Thelia\Module\BaseModule;
 use Thelia\Test\ActionIntegrationTestCase;
 
@@ -1218,40 +1219,81 @@ final class CartRuleDiscountTest extends ActionIntegrationTestCase
     }
 
     /**
-     * On the core that has quotes (Thelia 3.5), with its own guard: at payment the rule
-     * amount is not added on top of the discount agreed in the quote, and a rule that offers
-     * the shipping leaves the agreed postage.
+     * On the core that has quotes (Thelia 3.5), with its own guard and down the payment it
+     * dispatches: the rule amount is not added on top of the discount agreed in the quote.
      */
     #[Test]
-    public function theDiscountAndThePostageOfTheCartOfAQuoteAreLeftToTheCore(): void
+    public function theRuleAmountIsNotAddedAtPaymentToTheDiscountAgreedInAQuote(): void
+    {
+        $this->cartDiscountRule();
+        $cart = $this->cartOfAnAcceptedQuote(discount: '30', postage: '15');
+        self::assertSame($cart->getId(), $this->sessionCart()->getId(), 'the session holds the cart of the quote');
+
+        self::assertEqualsWithDelta(30.0, $this->discountWhenTheOrderIsCreated(), 0.001);
+        self::assertEqualsWithDelta(30.0, $this->discountOf($cart), 0.001);
+        self::assertNull(QueryBuilderCartDiscountQuery::create()->findPk($cart->getId()), 'nothing of a rule is kept with the cart of a quote');
+    }
+
+    /**
+     * Same core: a rule that offers the shipping announces nothing on the cart of a quote, and
+     * leaves the postage that was agreed.
+     */
+    #[Test]
+    public function aRuleThatOffersTheShippingLeavesThePostageAgreedInAQuote(): void
+    {
+        $this->cartDiscountRule(freeShipping: true);
+        $cart = $this->cartOfAnAcceptedQuote(discount: '30', postage: '15');
+
+        self::assertNull($this->getService(CartDiscountCalculator::class)->resolve($this->reloaded($cart)));
+
+        $postage = new CartCheckoutEvent($this->reloaded($cart));
+        $this->getService(CartDiscountListener::class)->removeCartPostageWhenFreeShipping($postage);
+        self::assertFalse($postage->isPropagationStopped());
+        self::assertEqualsWithDelta(15.0, (float) $this->reloaded($cart)->getPostage(), 0.001);
+    }
+
+    /**
+     * The cart of the session, turned into the cart of a quote its buyer accepted at its second
+     * revision, as the core builds one: it names the quote and the revision, and carries their
+     * discount and their postage. The buyer is signed in, or the session would hand another
+     * cart out. Skipped on a core without quotes.
+     */
+    private function cartOfAnAcceptedQuote(string $discount, string $postage): Cart
     {
         if (!class_exists(QuoteCartGuard::class)) {
             self::markTestSkipped('Quotes come with Thelia 3.5.');
         }
 
-        $this->cartDiscountRule(freeShipping: true);
         $cart = $this->cartWithAProduct();
-        $customer = $this->factory->customer($this->factory->customerTitle());
+        $buyer = $this->factory->customer($this->factory->customerTitle());
+        $this->session()->setCustomerUser($buyer);
+
         $quote = (new Quote())
             ->setRef('QUO' . random_int(10_000_000, 99_999_999))
-            ->setCustomerId($customer->getId())
+            ->setCustomerId($buyer->getId())
             ->setState('accepted')
+            ->setCurrentRevision(2)
             ->setCurrencyId($this->currency->getId());
         $quote->save();
-        CartQuery::create()->filterById($cart->getId())->update(['QuoteId' => $quote->getId(), 'Discount' => '30', 'Postage' => '15']);
+        (new QuoteRevision())
+            ->setQuoteId($quote->getId())
+            ->setNumber(2)
+            ->setAuthor('admin')
+            ->setState('sent')
+            ->setDiscount($discount)
+            ->setPostage($postage)
+            ->save();
+
+        $this->sessionCart()
+            ->setCustomerId($buyer->getId())
+            ->setQuoteId($quote->getId())
+            ->setQuoteRevision(2)
+            ->setDiscount($discount)
+            ->setPostage($postage)
+            ->save();
         $this->newRequest();
-        $listener = $this->getService(CartDiscountListener::class);
 
-        self::assertNull($this->getService(CartDiscountCalculator::class)->resolve($this->reloaded($cart)));
-
-        // The pass of ORDER_PAY: the cart of the session, whatever the event carries.
-        $listener->updateCartDiscount(new OrderEvent(new Order()));
-        self::assertEqualsWithDelta(30.0, $this->discountOf($cart), 0.001);
-
-        $postage = new CartCheckoutEvent($this->reloaded($cart));
-        $listener->removeCartPostageWhenFreeShipping($postage);
-        self::assertFalse($postage->isPropagationStopped());
-        self::assertEqualsWithDelta(15.0, (float) $this->reloaded($cart)->getPostage(), 0.001);
+        return $this->reloaded($cart);
     }
 
     /**
