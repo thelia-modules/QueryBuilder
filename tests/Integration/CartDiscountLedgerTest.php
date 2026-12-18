@@ -87,6 +87,29 @@ final class CartDiscountLedgerTest extends IntegrationTestCase
     }
 
     #[Test]
+    public function aRuleAmountAdoptedIsKeptAsWrittenByTheModule(): void
+    {
+        $ledger = new CartDiscountLedger();
+        $cartId = $this->cartId();
+
+        //A cart priced before the ledger existed: the column holds the rule amount, no row says so
+        $ledger->adopt($cartId, 10.0, 10.0);
+
+        self::assertSame(10.0, $ledger->writtenTotalOf($cartId));
+        self::assertSame(10.0, $ledger->nextTotal($cartId, 10.0, 10.0), 'the amount is not added a second time');
+    }
+
+    #[Test]
+    public function nothingIsAdoptedForACartNotSavedYet(): void
+    {
+        $ledger = new CartDiscountLedger();
+
+        $ledger->adopt(0, 10.0, 10.0);
+
+        self::assertNull($ledger->writtenTotalOf(0));
+    }
+
+    #[Test]
     public function whatWasWrittenIsKeptWithTheCartForTheNextRequest(): void
     {
         $cartId = $this->cartId();

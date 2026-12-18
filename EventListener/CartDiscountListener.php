@@ -52,10 +52,15 @@ use Thelia\Model\Map\CartTableMap;
  * on the cart of a quote and on a cart rebuilt from an accepted approval request the
  * core prices no coupon either, so the pass neither adds an amount nor takes one back.
  *
+ * Two columns cannot be read from the ledger alone, and the pass asks the coupons of
+ * the core about them before it works the total out (settleTheLedgerWithTheCoupons()):
+ * a column that holds the total written last while the coupons are worth exactly that
+ * total, and a column that holds the rule amount on a cart the ledger has no row for,
+ * written by a version that kept what it wrote in the session (2.3.0, 2.4.0).
+ *
  * The listener also hears the cart itself being saved (propel.pre.update.cart), for
  * two things. What the ledger keeps stands for a column nobody else wrote since: any
- * other write of the discount forgets it, so coupons the core prices again to
- * exactly the total written last are not taken for an untouched column. And the core
+ * other write of the discount to another value forgets it. And the core
  * prices the coupons outside any event: the checkout summary of the theme calls
  * Coupon::reconcileWithVatExemption() straight, on a new session or when the VAT
  * exemption of the cart changed. No point above hears that write, so the rule amount
@@ -216,9 +221,9 @@ final class CartDiscountListener implements EventSubscriberInterface, ResetInter
                 && abs($writtenDiscount - $totalOfTheModule) < CartDiscountLedger::TOLERANCE;
             $isOutsideAnyPoint = $this->discountPointDepth === 0;
 
-            //The coupons are priced only where the answer decides something: outside the
-            //points, and on the total of the module, which a value saved again also writes
-            $isTheCouponsOfTheCore = ($isOutsideAnyPoint || $isTheTotalOfTheModule)
+            //The coupons are priced outside the points only: inside one, the pass of the point
+            //tells the coupons from the total of the module (settleTheLedgerWithTheCoupons())
+            $isTheCouponsOfTheCore = $isOutsideAnyPoint
                 && $this->isTheCartOfTheSession($cartId)
                 && abs($writtenDiscount - $this->couponManager->getDiscount()) < CartDiscountLedger::TOLERANCE;
 
@@ -375,6 +380,7 @@ final class CartDiscountListener implements EventSubscriberInterface, ResetInter
         $this->inOneTransaction(function () use ($cart, $cartId, $ruleDiscountAmount, &$totalDiscount): void {
             $persistedCart = $this->persistedInstanceOf($cart);
             $columnDiscount = (float) $persistedCart->getDiscount();
+            $this->settleTheLedgerWithTheCoupons($cartId, $columnDiscount, $ruleDiscountAmount);
             $totalDiscount = $this->totalDiscount($cartId, $columnDiscount, $ruleDiscountAmount);
 
             if ($totalDiscount !== null && abs($columnDiscount - $totalDiscount) >= CartDiscountLedger::TOLERANCE) {
@@ -388,6 +394,52 @@ final class CartDiscountListener implements EventSubscriberInterface, ResetInter
 
         $cart->setDiscount((string) $totalDiscount);
         $session->getOrder()?->setDiscount((string) $totalDiscount);
+    }
+
+    /**
+     * The two columns the ledger cannot read by itself, told by the coupons of the core
+     * before the total is worked out. Both are asked of the cart of the session only, the
+     * one the core prices the coupons of.
+     *
+     * The column holds the total written last, and the coupons are worth exactly that: the
+     * core priced them again to the same value. Propel writes nothing when the value did not
+     * change on the instance it was set on (the one the module wrote, in a web request), so
+     * no write was heard. The column holds the coupons alone: the row is forgotten.
+     *
+     * The ledger has no row, and the column holds exactly the rule amount, which the coupons
+     * do not account for: it was written by a version that kept what it wrote in the session
+     * (2.3.0, 2.4.0). The column is taken as written by the module, and the amount is not
+     * added a second time. An amount something else wrote that comes to the rule amount to
+     * the cent is taken the same way.
+     */
+    private function settleTheLedgerWithTheCoupons(int $cartId, float $columnDiscount, ?float $ruleDiscountAmount): void
+    {
+        $totalOfTheModule = $this->cartDiscountLedger->writtenTotalOf($cartId);
+        $amountTheColumnMayHold = $totalOfTheModule ?? (self::discounts($ruleDiscountAmount) ? $ruleDiscountAmount : null);
+
+        //Any other column is read by the ledger itself, and the coupons are not priced for it
+        if (
+            $amountTheColumnMayHold === null
+            || !self::isTheSameAmount($columnDiscount, $amountTheColumnMayHold)
+            || !$this->isTheCartOfTheSession($cartId)
+        ) {
+            return;
+        }
+
+        $isTheCouponsOfTheCore = self::isTheSameAmount($columnDiscount, $this->couponManager->getDiscount());
+
+        if ($totalOfTheModule !== null && $isTheCouponsOfTheCore) {
+            $this->cartDiscountLedger->forget($cartId);
+        }
+
+        if ($totalOfTheModule === null && !$isTheCouponsOfTheCore) {
+            $this->cartDiscountLedger->adopt($cartId, $columnDiscount, $amountTheColumnMayHold);
+        }
+    }
+
+    private static function isTheSameAmount(float $discount, float $otherDiscount): bool
+    {
+        return abs($discount - $otherDiscount) < CartDiscountLedger::TOLERANCE;
     }
 
     /** The total to write in the column, or null when the column holds nothing of a rule. */
@@ -419,9 +471,10 @@ final class CartDiscountListener implements EventSubscriberInterface, ResetInter
     }
 
     /**
-     * Inside a transaction of the caller the writes already commit or roll back with it, and
-     * rolling back a nested one would refuse the commit of the caller: a discount that fails
-     * must not take the cart or the order with it.
+     * The column and the ledger are written in one transaction. Inside a transaction of the
+     * caller they commit or roll back with it, and nothing is rolled back here: Propel would
+     * then refuse the commit of the caller, and the cart or the order would be lost for a
+     * discount. A pass that fails half way there leaves what it already wrote to the caller.
      */
     private function inOneTransaction(callable $write): void
     {
