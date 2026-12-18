@@ -12,9 +12,8 @@ jobs:
     # A green run takes ~10 minutes; anything beyond this is a hang, fail fast.
     timeout-minutes: 30
     # The `main` axis proves the module against the tip of the core, the way the
-    # thelia/thelia repository tests itself. The core moves faster than this module
-    # releases, so that axis is informative: it annotates the run without failing it.
-    continue-on-error: ${{ matrix.thelia == 'main' }}
+    # thelia/thelia repository tests itself. It fails the run like the two others: the
+    # module sets no upper Thelia version, so what the next core breaks has to be seen here.
     strategy:
       fail-fast: false
       matrix:
