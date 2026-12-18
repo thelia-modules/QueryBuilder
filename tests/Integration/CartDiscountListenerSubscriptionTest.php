@@ -78,6 +78,8 @@ final class CartDiscountListenerSubscriptionTest extends IntegrationTestCase
     {
         $writers = [
             'updateOrderDiscount',
+            //Thelia 3.5: the switch of sale unit reads the coupon codes again, then prices them
+            'resolveCouponsOnTheNewSaleUnit',
             'updateDiscountOfAnAdjustedCart',
             'priceACartAdjustedWhileRestored',
             'reconcileWithVatExemption',
