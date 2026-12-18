@@ -27,10 +27,15 @@ use QueryBuilder\Model\Map\QueryBuilderCartDiscountTableMap;
  *
  * The row stands for a column nobody else wrote since: the listener forgets it as soon as
  * it hears another write of the column (forget()). For a write it does not hear, the
- * column is taken as untouched when it holds the total written last, to the cent: coupons
- * rewritten to exactly that total are then read as untouched, and the rule amount is taken
- * off them. The other way round, an amount something else added on top of that total is
- * read as a rewritten column, and the rule amount is added once more.
+ * column is taken as untouched when it holds the total written last, to the cent. The
+ * ledger cannot tell that column from coupons rewritten to exactly that total: the
+ * listener asks the coupons of the core, and forgets the row when they are worth the
+ * column. An amount something else added on top of that total, or took off it, is read
+ * as a rewritten column, and the rule amount is added once more.
+ *
+ * A cart priced by a version that kept what it wrote in the session has no row while its
+ * column holds a rule amount: the listener hands that column over (adopt()) when it holds
+ * exactly the amount of the rule and the coupons of the core do not account for it.
  *
  * Every read and write is one statement, never a model: the ledger is written inside the
  * save of the cart and inside the transactions of the core, where a model that fails rolls
@@ -77,6 +82,17 @@ final readonly class CartDiscountLedger
     public function writtenTotalOf(int $cartId): ?float
     {
         return $this->entryOf($cartId)['written'] ?? null;
+    }
+
+    /**
+     * The column holds a rule amount the ledger has no row for (a cart priced before the
+     * ledger existed): it is kept as written by the module.
+     */
+    public function adopt(int $cartId, float $written, float $applied): void
+    {
+        if ($cartId > 0) {
+            $this->keep($cartId, $written, $applied);
+        }
     }
 
     /** Something else wrote the column: what the module wrote there is not known to be in it any more. */

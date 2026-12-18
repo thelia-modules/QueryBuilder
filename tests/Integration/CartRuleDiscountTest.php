@@ -721,6 +721,128 @@ final class CartRuleDiscountTest extends ActionIntegrationTestCase
     }
 
     /**
+     * A web request pools the Propel instances: the core writes the coupons on the instance
+     * the module wrote its total on, and a value that is the same to the cent changes nothing
+     * there. No write is heard, and the coupons tell the column from an untouched one.
+     */
+    #[Test]
+    public function couponsRewrittenToTheTotalWrittenLastOnTheSameInstanceStillGetTheRuleAmount(): void
+    {
+        $this->automaticPromotion(5.0);
+        $this->cartDiscountRule();
+        Propel::enableInstancePooling();
+        CartTableMap::clearInstancePool();
+
+        try {
+            $cart = $this->cartWithAProduct();
+            // The rule amount, 10 % of 120: reading it from the calculator would hydrate the cart again.
+            $this->automaticPromotion(12.0);
+            $this->newRequest();
+            $event = new CartCheckoutEvent($this->sessionCart());
+            $event->setDeliveryModuleId($this->anyModuleId());
+            $this->dispatch($event, TheliaEvents::CART_SET_DELIVERY_MODULE);
+        } finally {
+            Propel::disableInstancePooling();
+        }
+
+        self::assertEqualsWithDelta(12.0, $this->ruleAmount($cart), 0.001);
+        self::assertEqualsWithDelta(5.0 + 2 * 12.0, $this->discountOf($cart), 0.001);
+        $this->assertKeptWithTheCart($cart, 5.0 + 2 * 12.0, 12.0);
+    }
+
+    /**
+     * A cart priced by 2.3.0 or 2.4.0 holds the rule amount in its column, and what was
+     * written was kept in the session, which this version does not read: the ledger has no
+     * row. A column worth exactly the rule amount, which no coupon accounts for, is taken as
+     * written by the module wherever the core leaves the column as it is.
+     */
+    #[Test]
+    public function aRuleAmountWrittenBeforeTheLedgerIsNotAddedASecondTimeAtPayment(): void
+    {
+        $this->cartDiscountRule();
+        $cart = $this->cartWithAProduct();
+        $ruleAmount = $this->ruleAmount($cart);
+        $this->asWrittenBeforeTheLedger($cart);
+
+        self::assertEqualsWithDelta($ruleAmount, $this->discountWhenTheOrderIsCreated(), 0.001);
+        $this->assertKeptWithTheCart($cart, $ruleAmount, $ruleAmount);
+    }
+
+    #[Test]
+    public function aRuleAmountWrittenBeforeTheLedgerIsKnownFromTheFirstPointThatLeavesTheColumn(): void
+    {
+        $this->cartDiscountRule();
+        $cart = $this->cartWithAProduct();
+        $ruleAmount = $this->ruleAmount($cart);
+        $this->asWrittenBeforeTheLedger($cart);
+
+        // The pass of a point without a cart event, as the VAT number check: no coupon explains
+        // the discount, the core left the column.
+        $this->getService(CartDiscountListener::class)->updateCartDiscount(new Event());
+
+        self::assertEqualsWithDelta($ruleAmount, $this->discountOf($cart), 0.001);
+        self::assertEqualsWithDelta($ruleAmount, $this->discountWhenTheOrderIsCreated(), 0.001);
+    }
+
+    #[Test]
+    public function couponsWorthTheRuleAmountAreNotTakenForARuleAmountWrittenBeforeTheLedger(): void
+    {
+        $this->cartDiscountRule();
+        $cart = $this->cartWithAProduct();
+        $ruleAmount = $this->ruleAmount($cart);
+        $this->automaticPromotion($ruleAmount);
+        // The column as the core leaves it: the coupons alone.
+        CartQuery::create()->filterById($cart->getId())->update(['Discount' => (string) $ruleAmount]);
+        $this->asWrittenBeforeTheLedger($cart);
+
+        $this->getService(CartDiscountListener::class)->updateCartDiscount(new Event());
+
+        self::assertEqualsWithDelta(2 * $ruleAmount, $this->discountOf($cart), 0.001);
+    }
+
+    /**
+     * The coupons the core prices are those of the cart of the session: they say nothing of
+     * another cart, whose column is read by the ledger alone.
+     */
+    #[Test]
+    public function aCartThatIsNotTheOneOfTheSessionIsNotSettledWithTheCouponsOfTheSession(): void
+    {
+        $this->cartDiscountRule();
+        $cart = $this->cartWithAProduct();
+        $ruleAmount = $this->ruleAmount($cart);
+        $this->asWrittenBeforeTheLedger($cart);
+        $this->session()->set(Session::SESSION_CART_ID_NAME, 0);
+
+        try {
+            $this->getService(CartDiscountListener::class)->updateCartDiscount(new CartEvent($this->reloaded($cart)));
+        } finally {
+            $this->session()->set(Session::SESSION_CART_ID_NAME, $cart->getId());
+        }
+
+        self::assertEqualsWithDelta(2 * $ruleAmount, $this->discountOf($cart), 0.001);
+    }
+
+    /**
+     * Known limit, kept on purpose: with no row of the ledger, an amount another module wrote
+     * that comes to exactly the rule amount cannot be told from one written before the ledger.
+     */
+    #[Test]
+    public function anAmountAnotherModuleWroteWorthTheRuleAmountIsTakenForOneWrittenBeforeTheLedger(): void
+    {
+        $this->cartDiscountRule();
+        $cart = $this->cartWithAProduct();
+        $ruleAmount = $this->ruleAmount($cart);
+
+        // Heard outside any event as something else than the total of the module: the row is forgotten.
+        $this->sessionCart()->setDiscount('30')->save();
+        $this->sessionCart()->setDiscount((string) $ruleAmount)->save();
+        self::assertNull(QueryBuilderCartDiscountQuery::create()->findPk($cart->getId()));
+
+        // The truth would be twice the amount: the credit and the rule.
+        self::assertEqualsWithDelta($ruleAmount, $this->discountWhenTheOrderIsCreated(), 0.001);
+    }
+
+    /**
      * Known limit, kept on purpose: an amount another module writes that comes to exactly
      * the total the module wrote last (a credit worth the rule amount on a cart without
      * coupon) changes nothing in the column, and is read as the rule amount still there.
@@ -1149,6 +1271,16 @@ final class CartRuleDiscountTest extends ActionIntegrationTestCase
         $session->clear();
         $session->set(Session::SESSION_CART_ID_NAME, $cartId);
         $this->newRequest();
+    }
+
+    /**
+     * The cart as 2.3.0 and 2.4.0 left it, in a new request: the column as it is, and no
+     * row of the ledger.
+     */
+    private function asWrittenBeforeTheLedger(Cart $cart): void
+    {
+        QueryBuilderCartDiscountQuery::create()->filterByCartId($cart->getId())->delete();
+        $this->sessionLost();
     }
 
     /**
