@@ -4,6 +4,27 @@ All notable changes to this module are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the module adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.0] 2026-12-16
+
+### Upgrade
+- `Config/update/2.5.0.sql` creates the table `query_builder_cart_discount`. It runs when the module is refreshed (`php Thelia module:refresh`), from `postUpdate()`, once the core has committed the transaction of the update. The core does not call `postUpdate()` again after a failure, and the module is by then recorded as 2.5.0: if the table is missing, run the script by hand. It can be replayed (`CREATE TABLE IF NOT EXISTS`).
+- A cart that still carries a rule amount written by 2.3.0 or 2.4.0 has no row in that table. The amount is recognised on the first point the cart goes through after the upgrade, the payment and the VAT number check included: when the column holds exactly the amount of the rule and the coupons of the core do not account for it, the column is taken as written by the module, and the amount is not added a second time.
+- Two such carts are not recognised: one whose rule amount changed since it was written (a rate edited in the back office), and one whose column also holds the amount of another module. If the next step of such a cart after the upgrade is the payment or the VAT number check, without any cart change or checkout selection in between, and no coupon can explain its discount (no code typed in, no automatic promotion declared in the shop), the rule amount is added a second time. Emptying `cart.discount` at the upgrade would settle them, and would also wipe the discounts of the other modules, so the module leaves the column alone. A maintenance window does not avoid it, since the carts outlive it; any cart change or checkout selection settles them.
+
+### Fixed
+- The cart discount of an ApplyCartDiscount rule is no longer lost on Thelia 3.4: it is added back wherever the core prices the coupons again, that is on the choice of the delivery module and of the addresses, the switch of sale unit, the lines repriced or removed by the core, the lines adjusted to their combination, the VAT number check, and right before the order is created (`ORDER_PAY`), so the order carries it.
+- The rule amount is no longer counted twice by a later request: what was written last is kept with the cart, in the new table `query_builder_cart_discount` (one row per cart, deleted with it), instead of the request, and dropped as soon as something else writes another value in the column. Coupons the core prices again to exactly that total still get the rule amount. A discount the module did not write (a coupon, another module) is left as it is, as the core does.
+- The update scripts of the module (`Config/update/*.sql`) run from `postUpdate()` instead of `update()`: a schema change ended the transaction the core opens around `update()`, and the core logged "Module QueryBuilder ended the database transaction of its update()".
+- On Thelia 3.5 (the `main` branch of the core), the cart of a quote and a cart rebuilt from an accepted approval request keep the discount that was agreed: the core prices no coupon on them, and a rule now adds nothing to them and takes nothing back. The postage of the cart of a quote is left as agreed too, while a rule can still offer the shipping of an approved cart, as a coupon of the core can. The cart discount fragment of the theme, the API addon and the postage estimate give the same answer.
+- A visitor whose session expired and whose cart came back from its cookie keeps the right discount where the core leaves it as it is (`ORDER_PAY`, VAT number check): a rate changed meanwhile replaces the old amount, a rule turned off takes its amount back, and a discount another module wrote is kept, short of the limits the README lists.
+- The rule amount is no longer dropped when the core prices the coupons outside any event, which the checkout summary of the Flexy theme asks for on a new session or when the VAT exemption of the cart changes: a visitor back with the cart cookie alone saw the cart page without the rule discount until the next cart change. The module hears the save of the cart of the session (`propel.pre.update.cart`) and puts its amount in the value being written when that value is the coupons as the core prices them. A discount another module writes outside any event is left as written, and gets the rule amount at the next cart change, checkout selection or payment.
+- The cart discount listener asks `Session::isUsable()` when the core has it (the 3.4 branch after 3.4.3 opens the session at its first write only), as the core coupon action does: a cart adjusted while it is restored for a visitor back with the cart cookie alone is no longer skipped.
+- A failure to apply the discount is logged with its cause.
+- Activation is refused on a Thelia older than 3.4, with the message naming the required version: the check still named 3.2, while `Config/module.xml` has required 3.4.0 since 2.3.0.
+- The amount of a rule that no longer applies (turned off, conditions no longer met) is taken back from the cart, including on a cart whose lines were adjusted while it was restored.
+- The current discount is read from the cart as the core wrote it, even when Propel pools no instances (a Messenger worker).
+- A long-running process (Messenger worker) starts each request without the cart discounts resolved or the carts flagged by the previous one.
+
 ## [2.4.0] 2026-12-15
 
 ### Changed
@@ -107,6 +128,7 @@ Port of the module to Thelia 3. The Thelia 2 line (1.x) is maintained on the `th
 - The `/query_builder/products/{hookCode}` Symfony route, replaced by the API Platform resource.
 - The `product.top` and `product.bottom` `BaseHook` front hooks, replaced by the theme hook implementation.
 
+[2.5.0]: https://github.com/thelia-modules/QueryBuilder/releases/tag/2.5.0
 [2.4.0]: https://github.com/thelia-modules/QueryBuilder/releases/tag/2.4.0
 [2.3.0]: https://github.com/thelia-modules/QueryBuilder/releases/tag/2.3.0
 [2.2.0]: https://github.com/thelia-modules/QueryBuilder/releases/tag/2.2.0

@@ -23,13 +23,14 @@ class QueryBuilder extends BaseModule
     /** @var string */
     public const DOMAIN_NAME = 'querybuilder';
 
-    public const MINIMUM_CORE_VERSION = '3.2.0';
+    /** The <thelia> bound of Config/module.xml: Thelia 3.2 and 3.3 stay on the 2.2 line of the module. */
+    public const MINIMUM_CORE_VERSION = '3.4.0';
 
     /**
      * The <thelia> bound of module.xml is not enforced by every 2.x core: a checkout
      * of this line dropped into a Thelia 2 shop must refuse to activate, with a message.
-     * Thelia 3.2 is the first core to offer the catalog price contract the product
-     * discounts plug into (CatalogPriceResolverInterface).
+     * Since 2.3.0 the module is built on Thelia 3.4: the constructor of the
+     * PricingActivityChecker it decorates, the points where the core prices the coupons.
      */
     public function preActivation(?ConnectionInterface $con = null): bool
     {
@@ -58,12 +59,19 @@ class QueryBuilder extends BaseModule
         $con ??= Propel::getConnection();
 
         // Children first: the foreign keys would refuse the parent while they are there.
+        $con->exec('DROP TABLE IF EXISTS `query_builder_cart_discount`');
         $con->exec('DROP TABLE IF EXISTS `query_builder_suggestion`');
         $con->exec('DROP TABLE IF EXISTS `query_builder_action`');
         $con->exec('DROP TABLE IF EXISTS `query_builder_rule`');
     }
 
-    public function update($currentVersion, $newVersion, ?ConnectionInterface $con = null): void
+    /**
+     * The scripts of Config/update change the schema, and MySQL commits the open transaction
+     * before a schema change: they run here, once the core has committed the transaction it
+     * opens around update(). The core does not call this again when a script fails, and the
+     * module is then recorded in its new version: the script is to be replayed by hand.
+     */
+    public function postUpdate(string $currentVersion, string $newVersion): void
     {
         $updateDir = __DIR__ . DS . 'Config' . DS . 'update';
 
@@ -77,7 +85,7 @@ class QueryBuilder extends BaseModule
             ->sortByName()
             ->in($updateDir);
 
-        $database = new Database($con);
+        $database = new Database(Propel::getConnection());
 
         /** @var \SplFileInfo $file */
         foreach ($finder as $file) {
