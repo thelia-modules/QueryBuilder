@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace QueryBuilder\EventListener;
 
+use QueryBuilder\Service\AgreedCartTermsInterface;
 use QueryBuilder\Service\CartDiscountCalculator;
 use QueryBuilder\Service\CartDiscountLedger;
 use QueryBuilder\Service\DeliveryModuleOptionPostageClearer;
@@ -46,6 +47,10 @@ use Thelia\Model\Map\CartTableMap;
  * it twice, whether the session that wrote it is still there or not. When no rule
  * discounts the cart any more, the amount it added is taken back; a discount put
  * by something else is left alone.
+ *
+ * A discount agreed before the order is left to the core (AgreedCartTermsInterface):
+ * on the cart of a quote and on a cart rebuilt from an accepted approval request the
+ * core prices no coupon either, so the pass neither adds an amount nor takes one back.
  *
  * The listener also hears the cart itself being saved (propel.pre.update.cart), for
  * two things. What the ledger keeps stands for a column nobody else wrote since: any
@@ -115,6 +120,7 @@ final class CartDiscountListener implements EventSubscriberInterface, ResetInter
         private readonly CartDiscountLedger $cartDiscountLedger,
         private readonly DeliveryModuleOptionPostageClearer $deliveryModuleOptionPostageClearer,
         private readonly CouponManager $couponManager,
+        private readonly AgreedCartTermsInterface $agreedCartTerms,
     ) {
     }
 
@@ -346,9 +352,16 @@ final class CartDiscountListener implements EventSubscriberInterface, ResetInter
      * put on the cart by something else stays, as the core leaves it.
      *
      * The column and what the ledger keeps of it are written together.
+     *
+     * A discount agreed before the order (the cart of a quote, a cart rebuilt from an accepted
+     * approval request) is left as the core leaves it: nothing is added, nothing is taken back.
      */
     private function applyRuleDiscount(Session $session, Cart $cart): void
     {
+        if ($this->agreedCartTerms->coverTheDiscountOf($cart)) {
+            return;
+        }
+
         $cartId = (int) $cart->getId();
         $ruleDiscountAmount = $this->cartDiscountCalculator->resolve($cart)?->amount;
 

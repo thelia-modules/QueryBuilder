@@ -11,6 +11,11 @@ use Thelia\Model\Cart;
  * Resolves the ApplyCartDiscount rules for a cart and values them: the single
  * source of the rule discount amount for the cart listener, the API addon and
  * the theme hook, so the three always agree.
+ *
+ * A rule grants nothing that was agreed before the order (AgreedCartTermsInterface):
+ * neither a discount nor the shipping on the cart of a quote, and no discount on a cart
+ * rebuilt from an accepted approval request, whose shipping a rule can still offer, as
+ * a coupon of the core can.
  */
 final readonly class CartDiscountCalculator
 {
@@ -18,11 +23,16 @@ final readonly class CartDiscountCalculator
         private CartDiscountResolutionService $cartDiscountResolutionService,
         private RuntimeContextFactory $runtimeContextFactory,
         private DeliveryCountryResolver $deliveryCountryResolver,
+        private AgreedCartTermsInterface $agreedCartTerms,
     ) {
     }
 
     public function resolve(Cart $cart): ?AppliedCartDiscount
     {
+        if ($this->agreedCartTerms->coverThePostageOf($cart)) {
+            return null;
+        }
+
         $cartDiscount = $this->cartDiscountResolutionService->getCartDiscount(
             $this->runtimeContextFactory->forCart($cart)
         );
@@ -31,15 +41,21 @@ final readonly class CartDiscountCalculator
             return null;
         }
 
+        $rate = $this->agreedCartTerms->coverTheDiscountOf($cart) ? null : $cartDiscount->rate;
+
+        if ($rate === null && !$cartDiscount->freeShipping) {
+            return null;
+        }
+
         $amount = null;
 
-        if ($cartDiscount->rate !== null) {
+        if ($rate !== null) {
             $productsTotal = $cart->getTaxedAmount($this->deliveryCountryResolver->resolve($cart), false);
-            $amount = round($productsTotal * $cartDiscount->rate / 100, 2);
+            $amount = round($productsTotal * $rate / 100, 2);
         }
 
         return new AppliedCartDiscount(
-            rate: $cartDiscount->rate,
+            rate: $rate,
             label: $cartDiscount->label,
             freeShipping: $cartDiscount->freeShipping,
             amount: $amount,

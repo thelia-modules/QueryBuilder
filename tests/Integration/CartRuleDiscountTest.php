@@ -15,8 +15,13 @@ use QueryBuilder\Model\QueryBuilderActionQuery;
 use QueryBuilder\Model\QueryBuilderCartDiscountQuery;
 use QueryBuilder\Model\QueryBuilderRule;
 use QueryBuilder\QueryBuilder;
+use QueryBuilder\Service\AgreedCartTermsInterface;
 use QueryBuilder\Service\CartDiscountCalculator;
+use QueryBuilder\Service\CartDiscountLedger;
 use QueryBuilder\Service\CartDiscountResolutionService;
+use QueryBuilder\Service\DeliveryCountryResolver;
+use QueryBuilder\Service\DeliveryModuleOptionPostageClearer;
+use QueryBuilder\Service\RuntimeContextFactory;
 use QueryBuilder\Tests\Support\CapturingTlogDestination;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\RequestStack;
@@ -38,6 +43,7 @@ use Thelia\Domain\Catalog\Quantity\QuantityDecision;
 use Thelia\Domain\Catalog\Quantity\QuantityRule;
 use Thelia\Model\CartItemQuery;
 use Thelia\Domain\Promotion\Coupon\Service\CouponManager;
+use Thelia\Domain\Quote\Cart\QuoteCartGuard;
 use Thelia\Log\Tlog;
 use Thelia\Model\Cart;
 use Thelia\Model\CartQuery;
@@ -51,6 +57,7 @@ use Thelia\Model\Order;
 use Thelia\Model\Product;
 use Thelia\Model\ProductSaleElements;
 use Thelia\Model\ProductSaleElementsQuery;
+use Thelia\Model\Quote;
 use Thelia\Module\BaseModule;
 use Thelia\Test\ActionIntegrationTestCase;
 
@@ -962,6 +969,164 @@ final class CartRuleDiscountTest extends ActionIntegrationTestCase
     }
 
     /**
+     * The cart of a quote: its discount and its postage were agreed, and the core prices
+     * neither again. The rules grant nothing there, wherever their amount is read.
+     */
+    #[Test]
+    public function aRuleGrantsNothingToACartWhoseDiscountAndPostageWereAgreed(): void
+    {
+        $this->cartDiscountRule(freeShipping: true);
+        $cart = $this->cartWithAProduct();
+        $onAnOrdinaryCart = $this->getService(CartDiscountCalculator::class)->resolve($this->reloaded($cart));
+        self::assertTrue($onAnOrdinaryCart?->freeShipping);
+        self::assertGreaterThan(0.0, $onAnOrdinaryCart->amount);
+
+        $calculator = $this->calculatorWith($this->agreedTerms(discount: true, postage: true));
+
+        self::assertNull($calculator->resolve($this->reloaded($cart)));
+    }
+
+    /**
+     * A cart rebuilt from an accepted approval request: the discount is the one the approver
+     * saw, and the shipping can still be offered, as a coupon of the core offers it.
+     */
+    #[Test]
+    public function aRuleStillOffersTheShippingOfACartWhoseDiscountAloneWasAgreed(): void
+    {
+        $this->cartDiscountRule(freeShipping: true);
+        $cart = $this->cartWithAProduct();
+
+        $applied = $this->calculatorWith($this->agreedTerms(discount: true, postage: false))->resolve($this->reloaded($cart));
+
+        self::assertNotNull($applied);
+        self::assertTrue($applied->freeShipping);
+        self::assertNull($applied->rate);
+        self::assertNull($applied->amount);
+    }
+
+    #[Test]
+    public function aRuleThatOnlyDiscountsGrantsNothingToACartWhoseDiscountWasAgreed(): void
+    {
+        $this->cartDiscountRule();
+        $cart = $this->cartWithAProduct();
+
+        self::assertNull($this->calculatorWith($this->agreedTerms(discount: true, postage: false))->resolve($this->reloaded($cart)));
+    }
+
+    #[Test]
+    public function aDiscountAgreedBeforeTheOrderIsLeftAsItIs(): void
+    {
+        $this->cartDiscountRule();
+        $cart = $this->cartWithAProduct();
+        $ruleAmount = $this->ruleAmount($cart);
+        // The agreed discount, as the core writes it when a quote becomes a cart.
+        CartQuery::create()->filterById($cart->getId())->update(['Discount' => '40']);
+        $this->newRequest();
+
+        $this->listenerWith($this->agreedTerms(discount: true, postage: true))
+            ->updateCartDiscount(new CartEvent($this->reloaded($cart)));
+
+        self::assertEqualsWithDelta(40.0, $this->discountOf($cart), 0.001, 'nothing is added to an agreed discount');
+        $this->assertKeptWithTheCart($cart, $ruleAmount, $ruleAmount);
+    }
+
+    #[Test]
+    public function aRuleTurnedOffTakesNothingBackFromADiscountAgreedBeforeTheOrder(): void
+    {
+        $rule = $this->cartDiscountRule();
+        $cart = $this->cartWithAProduct();
+        $ruleAmount = $this->ruleAmount($cart);
+        $rule->setActivate(0)->save();
+        $this->newRequest();
+
+        $this->listenerWith($this->agreedTerms(discount: true, postage: false))
+            ->updateCartDiscount(new CartEvent($this->reloaded($cart)));
+
+        self::assertEqualsWithDelta($ruleAmount, $this->discountOf($cart), 0.001);
+        $this->assertKeptWithTheCart($cart, $ruleAmount, $ruleAmount);
+    }
+
+    /**
+     * On the core that has quotes (Thelia 3.5), with its own guard: at payment the rule
+     * amount is not added on top of the discount agreed in the quote, and a rule that offers
+     * the shipping leaves the agreed postage.
+     */
+    #[Test]
+    public function theDiscountAndThePostageOfTheCartOfAQuoteAreLeftToTheCore(): void
+    {
+        if (!class_exists(QuoteCartGuard::class)) {
+            self::markTestSkipped('Quotes come with Thelia 3.5.');
+        }
+
+        $this->cartDiscountRule(freeShipping: true);
+        $cart = $this->cartWithAProduct();
+        $customer = $this->factory->customer($this->factory->customerTitle());
+        $quote = (new Quote())
+            ->setRef('QUO' . random_int(10_000_000, 99_999_999))
+            ->setCustomerId($customer->getId())
+            ->setState('accepted')
+            ->setCurrencyId($this->currency->getId());
+        $quote->save();
+        CartQuery::create()->filterById($cart->getId())->update(['QuoteId' => $quote->getId(), 'Discount' => '30', 'Postage' => '15']);
+        $this->newRequest();
+        $listener = $this->getService(CartDiscountListener::class);
+
+        self::assertNull($this->getService(CartDiscountCalculator::class)->resolve($this->reloaded($cart)));
+
+        // The pass of ORDER_PAY: the cart of the session, whatever the event carries.
+        $listener->updateCartDiscount(new OrderEvent(new Order()));
+        self::assertEqualsWithDelta(30.0, $this->discountOf($cart), 0.001);
+
+        $postage = new CartCheckoutEvent($this->reloaded($cart));
+        $listener->removeCartPostageWhenFreeShipping($postage);
+        self::assertFalse($postage->isPropagationStopped());
+        self::assertEqualsWithDelta(15.0, (float) $this->reloaded($cart)->getPostage(), 0.001);
+    }
+
+    private function agreedTerms(bool $discount, bool $postage): AgreedCartTermsInterface
+    {
+        return new class($discount, $postage) implements AgreedCartTermsInterface {
+            public function __construct(private readonly bool $discount, private readonly bool $postage)
+            {
+            }
+
+            public function coverTheDiscountOf(Cart $cart): bool
+            {
+                return $this->discount;
+            }
+
+            public function coverThePostageOf(Cart $cart): bool
+            {
+                return $this->postage;
+            }
+        };
+    }
+
+    private function calculatorWith(AgreedCartTermsInterface $agreedCartTerms): CartDiscountCalculator
+    {
+        return new CartDiscountCalculator(
+            $this->getService(CartDiscountResolutionService::class),
+            $this->getService(RuntimeContextFactory::class),
+            $this->getService(DeliveryCountryResolver::class),
+            $agreedCartTerms,
+        );
+    }
+
+    /** A listener of its own, called straight: the one of the container knows no agreed terms on Thelia 3.4. */
+    private function listenerWith(AgreedCartTermsInterface $agreedCartTerms): CartDiscountListener
+    {
+        return new CartDiscountListener(
+            $this->getService(RequestStack::class),
+            $this->dispatcher,
+            $this->getService(CartDiscountCalculator::class),
+            new CartDiscountLedger(),
+            new DeliveryModuleOptionPostageClearer(),
+            $this->getService(CouponManager::class),
+            $agreedCartTerms,
+        );
+    }
+
+    /**
      * What a new request of the same visitor starts from: the session is kept, every
      * memory of the previous request is forgotten.
      */
@@ -1128,7 +1293,7 @@ final class CartRuleDiscountTest extends ActionIntegrationTestCase
      * A turned-on GLOBAL rule without conditions (always eligible), carrying one
      * ApplyCartDiscount action.
      */
-    private function cartDiscountRule(): QueryBuilderRule
+    private function cartDiscountRule(bool $freeShipping = false): QueryBuilderRule
     {
         $rule = (new QueryBuilderRule())
             ->setName('Cart discount rule under test')
@@ -1141,7 +1306,10 @@ final class CartRuleDiscountTest extends ActionIntegrationTestCase
             ->setName('Cart discount action under test')
             ->setCode(ApplyCartDiscountAction::CODE)
             ->setType(ActionInterface::TYPE_ACTION)
-            ->setParameters(json_encode(['cart_discount_rate' => self::CART_DISCOUNT_RATE], \JSON_THROW_ON_ERROR))
+            ->setParameters(json_encode(
+                ['cart_discount_rate' => self::CART_DISCOUNT_RATE, 'cart_discount_free_shipping' => $freeShipping],
+                \JSON_THROW_ON_ERROR,
+            ))
             ->setActivate(1);
         $action->save();
 
