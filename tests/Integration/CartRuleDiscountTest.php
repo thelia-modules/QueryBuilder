@@ -35,25 +35,38 @@ use Thelia\Core\Event\Cart\CartCreateEvent;
 use Symfony\Contracts\EventDispatcher\Event;
 use Thelia\Core\Event\Cart\CartEvent;
 use Thelia\Core\Event\Cart\CartItemQuantityAdjustedEvent;
+use Thelia\Core\Event\Delivery\DeliveryPostageEvent;
 use Thelia\Core\Event\Order\OrderEvent;
+use Thelia\Core\Event\Payment\IsValidPaymentEvent;
 use Thelia\Core\Event\TheliaEvents;
 use Thelia\Core\HttpFoundation\Session\Session;
+use Thelia\Domain\Checkout\DTO\CheckoutPlacementRequest;
+use Thelia\Domain\Checkout\Service\CheckoutPlacementService;
+use Thelia\Domain\Checkout\Service\ConsentProvider;
 use Thelia\Domain\Catalog\Quantity\QuantityAdjustment;
 use Thelia\Domain\Catalog\Quantity\QuantityDecision;
 use Thelia\Domain\Catalog\Quantity\QuantityRule;
 use Thelia\Model\CartItemQuery;
 use Thelia\Domain\Promotion\Coupon\Service\CouponManager;
 use Thelia\Domain\Quote\Cart\QuoteCartGuard;
+use Thelia\Domain\Shipping\Service\PostageHandler;
 use Thelia\Log\Tlog;
+use Thelia\Model\Area;
+use Thelia\Model\AreaDeliveryModule;
 use Thelia\Model\Cart;
 use Thelia\Model\CartQuery;
+use Thelia\Model\ConsentQuery;
+use Thelia\Model\CountryArea;
 use Thelia\Model\Coupon;
 use Thelia\Model\CouponQuery;
 use Thelia\Model\Currency;
+use Thelia\Model\Customer;
 use Thelia\Model\Event\CartEvent as CartModelEvent;
 use Thelia\Model\Map\CartTableMap;
 use Thelia\Model\ModuleQuery;
 use Thelia\Model\Order;
+use Thelia\Model\OrderPostage;
+use Thelia\Model\OrderQuery;
 use Thelia\Model\Product;
 use Thelia\Model\ProductSaleElements;
 use Thelia\Model\ProductSaleElementsQuery;
@@ -1091,6 +1104,42 @@ final class CartRuleDiscountTest extends ActionIntegrationTestCase
     }
 
     /**
+     * The order the checkout really creates, down the path the theme and the API take
+     * (ORDER_PAY to its end): it carries the coupons and the rule amount, once.
+     */
+    #[Test]
+    public function theOrderTheCheckoutCreatesCarriesTheCouponsAndTheRuleAmountOnce(): void
+    {
+        $this->automaticPromotion(5.0);
+        $this->cartDiscountRule();
+        $cart = $this->cartWithAProduct();
+        $customer = $this->readyToPay($cart);
+        $ruleAmount = $this->ruleAmount($cart);
+        $this->newRequest();
+        $answerForTheModules = $this->deliveryAndPaymentModulesAnswering();
+
+        try {
+            // The delivery step of the checkout: the postage the carrier quotes goes on the cart.
+            $this->getService(PostageHandler::class)->handlePostageOnCart($this->reloaded($cart));
+
+            $result = $this->getService(CheckoutPlacementService::class)->place(
+                new CheckoutPlacementRequest($this->reloaded($cart), $customer, $this->currency, $this->factory->lang()),
+            );
+        } finally {
+            foreach ($answerForTheModules as $eventName => $listener) {
+                $this->dispatcher->removeListener($eventName, $listener);
+            }
+
+            $this->getService(ConsentProvider::class)->forgetCache();
+        }
+
+        $order = OrderQuery::create()->findPk($result->orderId);
+        self::assertNotNull($order);
+        self::assertEqualsWithDelta(5.0 + $ruleAmount, (float) $order->getDiscount(), 0.001);
+        self::assertEqualsWithDelta(5.0 + $ruleAmount, $this->discountOf($cart), 0.001);
+    }
+
+    /**
      * The cart of a quote: its discount and its postage were agreed, and the core prices
      * neither again. The rules grant nothing there, wherever their amount is read.
      */
@@ -1203,6 +1252,76 @@ final class CartRuleDiscountTest extends ActionIntegrationTestCase
         $listener->removeCartPostageWhenFreeShipping($postage);
         self::assertFalse($postage->isPropagationStopped());
         self::assertEqualsWithDelta(15.0, (float) $this->reloaded($cart)->getPostage(), 0.001);
+    }
+
+    /**
+     * What the checkout asks of a cart before it takes its payment, as the placement tests
+     * of the core set it up: a buyer, two addresses in a country a carrier serves, a carrier
+     * and a payment module, and no consent to answer.
+     */
+    private function readyToPay(Cart $cart): Customer
+    {
+        $country = $this->factory->country();
+        $deliveryModule = ModuleQuery::create()->findOneByCode('CustomDelivery');
+        $paymentModule = ModuleQuery::create()->findOneByCode('Cheque');
+        self::assertNotNull($deliveryModule, 'the test database has the CustomDelivery module (bin/test-prepare)');
+        self::assertNotNull($paymentModule, 'the test database has the Cheque module (bin/test-prepare)');
+
+        $area = (new Area())->setName('Cart rule discount test area ' . uniqid());
+        $area->save();
+        (new CountryArea())->setAreaId($area->getId())->setCountryId($country->getId())->save();
+        (new AreaDeliveryModule())->setAreaId($area->getId())->setDeliveryModuleId($deliveryModule->getId())->save();
+
+        $customer = $this->factory->customer($this->factory->customerTitle());
+        $this->factory->address($customer, $country);
+
+        // The buyer is signed in, and the cart is theirs: the session hands another cart out
+        // for one that belongs to somebody else.
+        $sessionCart = $this->sessionCart();
+        self::assertSame($cart->getId(), $sessionCart->getId());
+        $this->session()->setCustomerUser($customer);
+        $sessionCart
+            ->setCustomerId($customer->getId())
+            ->setAddressDeliveryId($this->factory->cartAddress(null, $country)->getId())
+            ->setAddressInvoiceId($this->factory->cartAddress(null, $country)->getId())
+            ->setDeliveryModuleId($deliveryModule->getId())
+            ->setPaymentModuleId($paymentModule->getId())
+            ->save();
+
+        foreach (ConsentQuery::create()->filterByMandatory(1)->find() as $consent) {
+            $consent->setActive(0)->save();
+        }
+
+        $this->getService(ConsentProvider::class)->forgetCache();
+
+        return $customer;
+    }
+
+    /**
+     * The carrier quotes a free delivery and the payment module accepts the cart, whatever
+     * the modules of the test database would answer.
+     *
+     * @return array<string, callable> the listeners to remove, by event name
+     */
+    private function deliveryAndPaymentModulesAnswering(): array
+    {
+        $listeners = [
+            TheliaEvents::MODULE_DELIVERY_GET_POSTAGE => static function (DeliveryPostageEvent $event): void {
+                $event->setValidModule(true);
+                $event->setPostage(new OrderPostage(0.0, 0.0, 'VAT'));
+                $event->stopPropagation();
+            },
+            TheliaEvents::MODULE_PAYMENT_IS_VALID => static function (IsValidPaymentEvent $event): void {
+                $event->setValidModule(true);
+                $event->stopPropagation();
+            },
+        ];
+
+        foreach ($listeners as $eventName => $listener) {
+            $this->dispatcher->addListener($eventName, $listener, 512);
+        }
+
+        return $listeners;
     }
 
     private function agreedTerms(bool $discount, bool $postage): AgreedCartTermsInterface
