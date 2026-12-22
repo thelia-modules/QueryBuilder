@@ -4,6 +4,11 @@ All notable changes to this module are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the module adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.1] 2026-12-22
+
+### Security
+- Build dependencies with a security advisory updated in the lock file. The shipped assets do not change.
+
 ## [2.5.0] 2026-12-16
 
 ### Upgrade
